@@ -1,5 +1,5 @@
-//! The programs this tool runs and the versions it accepts of them. It downloads nothing: a missing or wrong
-//! one is an error that says what to install.
+//! The programs this tool runs and the versions it accepts of them. It never downloads
+//! `wasm-bindgen` or `wasm-opt`: a missing or wrong one is an error that says what to install.
 
 use std::io;
 use std::process::{Command, Stdio};

@@ -51,20 +51,35 @@ rune-web-build build -p mek-app --out target/web --json
 - The module is the artifact cargo reports for the package asked for with `-p`: its `cdylib` library, or the binary named by
   `--bin`. A wasm file built for a dependency, or for another target of the package, is never taken for it. `--name`
   must be one file name (no `/` or `\`, not starting with `.` or `-`); the module has to be among the compressed files.
-- The bundle is written to `<out>.partial` and renamed to `<out>` when everything is done. Once the arguments are
-  accepted, the earlier bundle is removed before anything else is checked, so a build that fails for any reason leaves no
-  folder and no old bundle that looks new. The one exception is a folder that is not empty and was not written by this tool
-  (it has no `.rune-web-build` file): it is never touched, exit 14. A usage error (exit 2) happens before anything is
-  touched.
-- One build at a time writes to one `--out`: it holds a lock on `<out>.lock` (left beside the bundle) and a second build
-  to the same folder stops with exit 15 without touching anything.
+- `-p` takes what cargo's `-p` takes (`app`, `app@0.1.0`, a package URL) except a pattern, which can be several packages.
+- The bundle is written to `<out>.partial` and renamed to `<out>` when everything is done. Once the build has that folder,
+  the earlier bundle is removed before anything else is checked, so a build that fails after that leaves no folder and no
+  old bundle that looks new. A usage error (exit 2) happens before anything is touched.
+
+### What it touches beside `--out`
+
+| Path | What the tool does with it | Its own if |
+| --- | --- | --- |
+| `<out>` | removes and replaces it | it is a folder, not a link, and is empty or has a `.rune-web-build` file this tool wrote |
+| `<out>.partial` | works in it, then renames or removes it | it is a folder, not a link, and is empty or has a `.rune-web-build.building` file this tool wrote |
+| missing parent folders of `<out>` | makes them | |
+
+- No other path beside `<out>` is created, opened or removed. (Cargo writes to its own target folder.) A
+  `<out>.lock` from an earlier version of this tool is no longer used, and is left for you to delete.
+- Anything else at either path is kept as it is, whatever it is: exit 14, or 13 if the tool can't read it. Nothing has been
+  changed then, so **an earlier bundle in `<out>` is still there** and is not from this build; the message says so.
+- One build at a time writes to one `--out`. The lock is on the `.building` file inside `<out>.partial`, so it holds
+  however the path is written, also through a linked parent folder. A second build stops with exit 15 and changes nothing.
+- A killed build doesn't block the next one, which clears what it left. If the `wasm-bindgen` or `wasm-opt` it had started is
+  still running, the folder stays locked until that ends.
+- `--out` can't end in `.partial` (exit 2).
 
 ## Exit codes
 
 | Code | Means |
 | --- | --- |
 | 0 | Built; the report is on stdout |
-| 2 | No command given (nothing was done), or a usage error (a bad `--name` included) |
+| 2 | No command given (nothing was done), or a usage error (a bad `--name`, `--out` or `-p` included) |
 | 3 | No `Cargo.toml` here or above, or `Cargo.lock` can't be read |
 | 4 | `Cargo.lock` has no `wasm-bindgen`, or more than one version of it |
 | 5 | `wasm-bindgen` is not on `PATH` |
@@ -76,8 +91,8 @@ rune-web-build build -p mek-app --out target/web --json
 | 11 | `wasm-opt` is not the accepted release |
 | 12 | `wasm-opt` failed |
 | 13 | Reading or writing the bundle failed, or there was nothing to compress |
-| 14 | `--out` holds files this tool didn't write |
-| 15 | Another build is writing to the same `--out` |
+| 14 | `--out` or `<out>.partial` is something this tool didn't write; nothing was changed |
+| 15 | Another build, or a program it started, is writing to the same `--out`; nothing was changed |
 | other | cargo's own exit code when `cargo build` fails (101 for a compile error), kept as it is |
 
 ## Measured

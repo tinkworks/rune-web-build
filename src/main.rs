@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
+use clap::builder::{PathBufValueParser, TypedValueParser};
 use clap::{Args, Parser, Subcommand};
 
 use failure::{Code, Failure};
@@ -31,16 +32,19 @@ enum Command {
     ///
     /// Run it in the package's workspace: cargo picks that folder's toolchain and Cargo.lock, and may fetch
     /// the crates the lockfile names. The tool never downloads wasm-bindgen or wasm-opt: a missing or wrong one
-    /// is an error that says what to install. The bundle is written to a temporary folder and renamed. Once the
-    /// arguments are accepted, the earlier bundle this tool wrote is removed first, so a build that fails
-    /// leaves no bundle (a folder this tool did not write is never touched). One build at a time per --out.
+    /// is an error that says what to install.
+    ///
+    /// The bundle is written to the folder `<out>.partial` and renamed. A build first takes that folder, then
+    /// removes the earlier bundle, so one that fails after that leaves no bundle. If another build has the
+    /// folder, or if it or `<out>` is something this tool did not write, the build stops and changes nothing; in
+    /// the second case an earlier bundle is still there. No other path beside `<out>` is used.
     Build(BuildArgs),
 }
 
 #[derive(Args)]
 struct BuildArgs {
-    /// The package to compile (cargo's `-p`)
-    #[arg(short, long)]
+    /// The one package to compile: a name, `name@version`, or another form cargo's `-p` takes, without patterns
+    #[arg(short, long, value_parser = one_package)]
     package: String,
     /// Compile this binary instead of the package's library
     #[arg(long)]
@@ -54,8 +58,9 @@ struct BuildArgs {
     /// The cargo profile. Its settings are the package's own; cargo's `CARGO_PROFILE_*` variables apply
     #[arg(long, default_value = "release")]
     profile: String,
-    /// The folder to write the bundle to; replaced only if empty or written by this tool
-    #[arg(long, default_value = "target/web")]
+    /// The folder to write the bundle to; replaced only if empty or written by this tool. Not a name that ends
+    /// in `.partial`
+    #[arg(long, default_value = "target/web", value_parser = PathBufValueParser::new().try_map(out_folder))]
     out: PathBuf,
     /// Run wasm-opt at this level (pinned release; see the README). Off by default, and then it is reported as not run
     #[arg(long, value_name = "LEVEL", default_value = "none", value_parser = ["none", "z", "s", "1", "2", "3", "4"])]
@@ -78,6 +83,22 @@ fn file_name(name: &str) -> Result<String, String> {
         return Err(format!("{name:?} must be one file name: not empty, no / or \\, and not starting with . or -"));
     }
     Ok(name.to_string())
+}
+
+/// Cargo's `-p` also takes patterns (`app-*`), which can be several packages; a bundle is of one.
+fn one_package(package: &str) -> Result<String, String> {
+    if package.contains(['*', '[', ']']) || (package.contains('?') && !package.contains("://")) {
+        return Err("name one package, not a pattern".to_string());
+    }
+    Ok(package.to_string())
+}
+
+/// `<out>.partial` is where a build to `<out>` works, so no bundle may have such a name.
+fn out_folder(out: PathBuf) -> Result<PathBuf, String> {
+    if bundle::is_partial(&out) {
+        return Err(format!("a name that ends in {} is for the folder a build works in", bundle::PARTIAL));
+    }
+    Ok(out)
 }
 
 fn build(args: &BuildArgs) -> Result<Report, Failure> {
@@ -126,13 +147,13 @@ fn build(args: &BuildArgs) -> Result<Report, Failure> {
         .unwrap_or_else(|| args.package.replace('-', "_"));
     file_name(&name).map_err(|e| Failure::new(Code::BindgenFailed, format!("the module's name: {e}")))?;
     let start = Instant::now();
-    let module = build::bindgen(&wasm, staging.dir(), &name, args.names)?;
+    let module = build::bindgen(&wasm, staging.dir(), &name, args.names, staging.lock_for_child()?)?;
     steps.push(Step { name: "wasm-bindgen", time: Some(start.elapsed()), note: format!("{bindgen_version}, the lockfile's") });
 
     let module_before_opt = size(&module)?;
     if run_opt {
         let start = Instant::now();
-        build::wasm_opt(&module, &args.opt, args.names)?;
+        build::wasm_opt(&module, &args.opt, args.names, staging.lock_for_child()?)?;
         steps.push(Step {
             name: "wasm-opt",
             time: Some(start.elapsed()),
