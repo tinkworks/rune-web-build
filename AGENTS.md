@@ -38,7 +38,13 @@ gh workflow run ci.yml -f job=rust -f ref=<full sha> -f test='test(=name)'
 
 ## Map
 
-- `src/main.rs`: the command line. It must never exit with 0 without having done something.
+- `src/main.rs`: the command line and the order of the steps. It must never exit with 0 without having done something.
+- `src/build.rs`: cargo, `wasm-bindgen` and `wasm-opt` as child processes. `src/tools.rs`: the versions it accepts.
+  `src/lockfile.rs`: the `wasm-bindgen` version in `Cargo.lock`. `src/failure.rs`: the exit codes (the README's table).
+- `src/bundle.rs`: the output folder, written to `<out>.partial` and renamed, under a lock on `<out>.lock`; the earlier bundle is cleared first. `src/compress.rs`: gzip and Brotli, in parallel.
+  `src/report.rs`: the text and JSON report.
+- `tests/fixtures/hello`: the crate `tests/cli.rs` really builds for wasm; CI installs `wasm-bindgen` (its version is in the
+  fixture's lockfile and `ci.yml`) for it.
 - `tests/cli.rs`: runs the built binary.
 - `mek/pull-request.js`: what [mek](https://github.com/tinkworks/mek) checks on a pull request, beside `ci.yml`.
 
@@ -46,11 +52,11 @@ gh workflow run ci.yml -f job=rust -f ref=<full sha> -f test='test(=name)'
 
 From tinkworks/mek#463, in this order:
 
-1. Build: compile for `wasm32-unknown-unknown` and run the `wasm-bindgen` version in the lockfile. A mismatch is an
-   error with its own exit code.
-2. `wasm-opt`, then gzip and brotli side by side, with each step's time in the report.
+1. Done: `build` compiles for `wasm32-unknown-unknown` and runs the `wasm-bindgen` version in the lockfile.
+2. Done: optional `wasm-opt` (release 126), then gzip and brotli side by side, each step's time in the report.
 3. The size budget: a checked-in file with raw and compressed bytes. Over it fails and names the growth.
 4. The boot check: a pinned headless browser, and a failure on a panic or no first frame within a time limit.
 5. A key over everything the build reads, so an unchanged build answers from the earlier bundle. A property test changes
    each input and expects a new key; a recorded build lists the files that were really opened.
-6. Measure on mek's app, then `webBuild()` and `webBoot()` in mek, then releases.
+6. Measured once for steps 1 and 2 (README, "Measured"); `--split` (Rune's `rune split` and manifests, which mek's app
+   ships) is not covered. Measure on mek's app, then `webBuild()` and `webBoot()` in mek, then releases.

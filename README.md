@@ -2,7 +2,9 @@
 
 Builds a Rune app for the browser, checks its size against a budget, and checks that it starts.
 
-**Status:** nothing works yet. The command exits with 2 and says so. The plan is in [AGENTS.md](AGENTS.md).
+**Status:** `build` works: it compiles a package for the browser, runs `wasm-bindgen`, optionally `wasm-opt`, and writes
+gzip and Brotli copies. The size budget, the boot check and the reuse key are not built yet; the plan is in
+[AGENTS.md](AGENTS.md).
 
 ## What it will answer
 
@@ -18,17 +20,82 @@ command and say:
 
 It builds for the browser only. It will not judge what the page looks like: that is a comparison of pictures.
 
-## Build
+## Build a tool
 
 ```bash
 cargo build --release
 ```
 
+## Use
+
+Run it in the package's workspace, so cargo picks that folder's `rust-toolchain.toml` and `Cargo.lock`:
+
+```bash
+cd app
+rune-web-build build -p mek-app --out target/web --json
+```
+
+- It runs `cargo build --locked --target wasm32-unknown-unknown` for the package's library (`--bin NAME` for a binary), with
+  cargo's output shown and its exit code kept. The profile is the package's own (`--profile`, default `release`); cargo's
+  `CARGO_PROFILE_*` and `RUSTFLAGS` variables apply as they do for cargo.
+- It then runs `wasm-bindgen --target web` of exactly the version `Cargo.lock` pins, checked before cargo starts. It
+  never downloads `wasm-bindgen` or `wasm-opt`: a missing or wrong one is an error that says what to install (cargo
+  itself may fetch the crates the lockfile names).
+- `--opt z|s|1|2|3|4` runs `wasm-opt` at that level, with the feature flags mek's `web-build.sh` gives it. It is off by
+  default (mek measured `-Oz` making Brotli larger) and the report says it did not run. The accepted release is
+  `version_126`, the one mek's measurements used; another one is an error.
+- gzip (level 9) and Brotli (quality 11) copies of every `.wasm`, `.js`, `.json` and `.ttf` are written beside the
+  file, in parallel on every core. These are mek's levels.
+- The report, as text or `--json`, has each step's time and, per file, raw, gzip and Brotli bytes and the time each
+  copy took.
+- The module is the artifact cargo reports for the package asked for with `-p`: its `cdylib` library, or the binary named by
+  `--bin`. A wasm file built for a dependency, or for another target of the package, is never taken for it. `--name`
+  must be one file name (no `/` or `\`, not starting with `.` or `-`); the module has to be among the compressed files.
+- The bundle is written to `<out>.partial` and renamed to `<out>` when everything is done. Once the arguments are
+  accepted, the earlier bundle is removed before anything else is checked, so a build that fails for any reason leaves no
+  folder and no old bundle that looks new. The one exception is a folder that is not empty and was not written by this tool
+  (it has no `.rune-web-build` file): it is never touched, exit 14. A usage error (exit 2) happens before anything is
+  touched.
+- One build at a time writes to one `--out`: it holds a lock on `<out>.lock` (left beside the bundle) and a second build
+  to the same folder stops with exit 15 without touching anything.
+
 ## Exit codes
 
 | Code | Means |
 | --- | --- |
-| 2 | No answer. Today, always, except for `--help` and `--version` |
+| 0 | Built; the report is on stdout |
+| 2 | No command given (nothing was done), or a usage error (a bad `--name` included) |
+| 3 | No `Cargo.toml` here or above, or `Cargo.lock` can't be read |
+| 4 | `Cargo.lock` has no `wasm-bindgen`, or more than one version of it |
+| 5 | `wasm-bindgen` is not on `PATH` |
+| 6 | `wasm-bindgen` on `PATH` is not the lockfile's version |
+| 7 | cargo could not be run, or was killed before it had an exit code |
+| 8 | cargo succeeded and reported no wasm file for the package (or target) asked for, or one that is not there, or several |
+| 9 | `wasm-bindgen` failed, wrote no module, or the module is not among the compressed files |
+| 10 | `--opt` asked for and `wasm-opt` is not on `PATH` |
+| 11 | `wasm-opt` is not the accepted release |
+| 12 | `wasm-opt` failed |
+| 13 | Reading or writing the bundle failed, or there was nothing to compress |
+| 14 | `--out` holds files this tool didn't write |
+| 15 | Another build is writing to the same `--out` |
+| other | cargo's own exit code when `cargo build` fails (101 for a compile error), kept as it is |
+
+## Measured
+
+Machine: a 4-vCPU, 3.9 GB x86_64 cloud VM, rustc 1.100.1, `wasm-bindgen` 0.2.129, 2026-12-20. mek's app at the head of
+tinkworks/mek#501 (`9a65fa8`), Rune at `85ff08c`, cold target directories, dependencies fetched beforehand. Both
+builds use the size preset of Rune's `scripts/web-build.sh` (`--size`: opt-level z, fat LTO, 1 codegen unit,
+panic abort, no debug info), for the one WebGPU variant, without `--split`.
+
+| | mek's `web-build.sh mek-app --size` | `rune-web-build build -p mek-app` |
+| --- | --- | --- |
+| cargo, cold | 242 s | about 244 s (292 s in all, less the two rows below) |
+| `wasm-bindgen` | inside the script | 4.4 s |
+| `app_bg.wasm`, raw | 14,014,879 B | 14,016,455 B (+0.011%: the module's name is in its glue) |
+| gzip 9 and Brotli 11 of the bundle's 20 files | `finish.py`'s `compress()`: 53.9 s | 42.8 s |
+| `app_bg.wasm` gzip / Brotli | 5,434,098 / 4,015,117 B | 5,438,107 / 4,017,931 B (+0.07%) |
+
+The commands are in the pull request. The numbers are one run each on a shared VM, so each time is rough.
 
 ## License
 

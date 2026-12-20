@@ -1,18 +1,200 @@
 //! Builds a Rune app for the browser, checks its size against a budget, and checks that it starts.
 
+mod build;
+mod bundle;
+mod compress;
+mod failure;
+mod lockfile;
+mod report;
+mod tools;
+
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Instant;
 
-use clap::Parser;
+use clap::{Args, Parser, Subcommand};
 
-/// No answer: nothing was done.
-const NO_ANSWER: u8 = 2;
+use failure::{Code, Failure};
+use report::{Report, Step};
 
 #[derive(Parser)]
 #[command(name = "rune-web-build", version, about)]
-struct Cli {}
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Compile a package for the browser, run wasm-bindgen, optionally wasm-opt, then gzip and brotli.
+    ///
+    /// Run it in the package's workspace: cargo picks that folder's toolchain and Cargo.lock, and may fetch
+    /// the crates the lockfile names. The tool never downloads wasm-bindgen or wasm-opt: a missing or wrong one
+    /// is an error that says what to install. The bundle is written to a temporary folder and renamed. Once the
+    /// arguments are accepted, the earlier bundle this tool wrote is removed first, so a build that fails
+    /// leaves no bundle (a folder this tool did not write is never touched). One build at a time per --out.
+    Build(BuildArgs),
+}
+
+#[derive(Args)]
+struct BuildArgs {
+    /// The package to compile (cargo's `-p`)
+    #[arg(short, long)]
+    package: String,
+    /// Compile this binary instead of the package's library
+    #[arg(long)]
+    bin: Option<String>,
+    /// Cargo features, as `--features`
+    #[arg(long)]
+    features: Option<String>,
+    /// Cargo's `--no-default-features`
+    #[arg(long)]
+    no_default_features: bool,
+    /// The cargo profile. Its settings are the package's own; cargo's `CARGO_PROFILE_*` variables apply
+    #[arg(long, default_value = "release")]
+    profile: String,
+    /// The folder to write the bundle to; replaced only if empty or written by this tool
+    #[arg(long, default_value = "target/web")]
+    out: PathBuf,
+    /// Run wasm-opt at this level (pinned release; see the README). Off by default, and then it is reported as not run
+    #[arg(long, value_name = "LEVEL", default_value = "none", value_parser = ["none", "z", "s", "1", "2", "3", "4"])]
+    opt: String,
+    /// The file name wasm-bindgen gives its output (default: the module's)
+    #[arg(long, value_parser = file_name)]
+    name: Option<String>,
+    /// Keep the function names in the module (wasm-bindgen's name section; wasm-opt's `-g`)
+    #[arg(long)]
+    names: bool,
+    /// Print the report as JSON
+    #[arg(long)]
+    json: bool,
+}
+
+/// `--name` becomes file names inside the bundle, so it is one plain name: no separator, and no leading dot
+/// (a hidden file, `..`) or dash (read as an option by wasm-bindgen).
+fn file_name(name: &str) -> Result<String, String> {
+    if name.is_empty() || name.contains(['/', '\\']) || name.starts_with(['.', '-']) {
+        return Err(format!("{name:?} must be one file name: not empty, no / or \\, and not starting with . or -"));
+    }
+    Ok(name.to_string())
+}
+
+fn build(args: &BuildArgs) -> Result<Report, Failure> {
+    // First, so that whatever fails below leaves no earlier bundle that looks like this build's.
+    let staging = bundle::Staging::begin(&args.out)?;
+    let lock_path = build::lockfile()?;
+    let lock =
+        fs::read_to_string(&lock_path).map_err(|e| Failure::new(Code::NoInput, format!("cannot read {}: {e}", lock_path.display())))?;
+    let bindgen_version = match lockfile::versions_of(&lock, "wasm-bindgen").as_slice() {
+        [one] => one.clone(),
+        [] => {
+            return Err(Failure::new(
+                Code::NoBindgenInLock,
+                format!("{} has no wasm-bindgen: add the crate to the package that is built for the browser", lock_path.display()),
+            ));
+        }
+        many => {
+            return Err(Failure::new(
+                Code::NoBindgenInLock,
+                format!("{} pins wasm-bindgen {}: there must be one version", lock_path.display(), many.join(" and ")),
+            ));
+        }
+    };
+    tools::check_bindgen(&bindgen_version)?;
+    let run_opt = args.opt != "none";
+    if run_opt {
+        tools::check_wasm_opt()?;
+    }
+
+    let mut steps = Vec::new();
+
+    let start = Instant::now();
+    let wasm = build::cargo(&build::Compile {
+        package: &args.package,
+        bin: args.bin.as_deref(),
+        features: args.features.as_deref(),
+        no_default_features: args.no_default_features,
+        profile: &args.profile,
+    })?;
+    steps.push(Step { name: "cargo", time: Some(start.elapsed()), note: format!("{} for {}", args.package, build::TARGET) });
+
+    let name = args
+        .name
+        .clone()
+        .or_else(|| wasm.file_stem().map(|s| s.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| args.package.replace('-', "_"));
+    file_name(&name).map_err(|e| Failure::new(Code::BindgenFailed, format!("the module's name: {e}")))?;
+    let start = Instant::now();
+    let module = build::bindgen(&wasm, staging.dir(), &name, args.names)?;
+    steps.push(Step { name: "wasm-bindgen", time: Some(start.elapsed()), note: format!("{bindgen_version}, the lockfile's") });
+
+    let module_before_opt = size(&module)?;
+    if run_opt {
+        let start = Instant::now();
+        build::wasm_opt(&module, &args.opt, args.names)?;
+        steps.push(Step {
+            name: "wasm-opt",
+            time: Some(start.elapsed()),
+            note: format!("-O{} at release {}", args.opt, tools::WASM_OPT_VERSION),
+        });
+    } else {
+        steps.push(Step { name: "wasm-opt", time: None, note: "did not run: --opt is none".to_string() });
+    }
+    let module_after_opt = size(&module)?;
+
+    let start = Instant::now();
+    let files = compress::compress_all(staging.dir())?;
+    let busy = |pick: fn(&compress::Sized) -> std::time::Duration| files.iter().map(pick).sum::<std::time::Duration>();
+    steps.push(Step {
+        name: "compress",
+        time: Some(start.elapsed()),
+        note: format!(
+            "gzip 9 and brotli 11 side by side; work: gzip {:.2} s, brotli {:.2} s",
+            busy(|f| f.gzip_time).as_secs_f64(),
+            busy(|f| f.brotli_time).as_secs_f64()
+        ),
+    });
+
+    let module_name = format!("{name}_bg.wasm");
+    if !files.iter().any(|f| f.path == Path::new(&module_name)) {
+        return Err(Failure::new(Code::BindgenFailed, format!("{module_name} is not among the compressed files of the bundle")));
+    }
+    staging.publish()?;
+    Ok(Report {
+        package: args.package.clone(),
+        profile: args.profile.clone(),
+        out: args.out.clone(),
+        bindgen_version,
+        steps,
+        module_before_opt,
+        module_after_opt,
+        files,
+    })
+}
+
+fn size(path: &std::path::Path) -> Result<u64, Failure> {
+    fs::metadata(path).map(|m| m.len()).map_err(|e| Failure::new(Code::Io, format!("cannot read {}: {e}", path.display())))
+}
 
 fn main() -> ExitCode {
-    let Cli {} = Cli::parse();
-    eprintln!("rune-web-build: nothing is built yet, so nothing was done");
-    ExitCode::from(NO_ANSWER)
+    let cli = Cli::parse();
+    let Some(Command::Build(args)) = cli.command else {
+        eprintln!("rune-web-build: no command was given, so nothing was done (try `build --help`)");
+        return ExitCode::from(Code::NoAnswer as u8);
+    };
+    match build(&args) {
+        Ok(report) => {
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&report.json()).unwrap_or_default());
+            } else {
+                print!("{}", report.text());
+            }
+            ExitCode::SUCCESS
+        }
+        Err(failure) => {
+            eprintln!("rune-web-build: {failure}");
+            ExitCode::from(failure.code)
+        }
+    }
 }
