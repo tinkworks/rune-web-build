@@ -35,3 +35,22 @@ until you find the one that broke it, then fix forward:
 ```bash
 gh workflow run ci.yml -f job=rust -f ref=<full sha> -f test='test(=name)'
 ```
+
+## Map
+
+- `src/main.rs`: the command line. It must never exit with 0 without having done something.
+- `tests/cli.rs`: runs the built binary.
+- `mek/pull-request.js`: what [mek](https://github.com/tinkworks/mek) checks on a pull request, beside `ci.yml`.
+
+## Next
+
+From tinkworks/mek#463, in this order:
+
+1. Build: compile for `wasm32-unknown-unknown` and run the `wasm-bindgen` version in the lockfile. A mismatch is an
+   error with its own exit code.
+2. `wasm-opt`, then gzip and brotli side by side, with each step's time in the report.
+3. The size budget: a checked-in file with raw and compressed bytes. Over it fails and names the growth.
+4. The boot check: a pinned headless browser, and a failure on a panic or no first frame within a time limit.
+5. A key over everything the build reads, so an unchanged build answers from the earlier bundle. A property test changes
+   each input and expects a new key; a recorded build lists the files that were really opened.
+6. Measure on mek's app, then `webBuild()` and `webBoot()` in mek, then releases.
