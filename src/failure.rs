@@ -31,6 +31,8 @@ pub(crate) enum Code {
     Io = 13,
     /// The output folder holds something this tool didn't write.
     NotOurs = 14,
+    /// Another build is writing to the same output folder.
+    Busy = 15,
 }
 
 #[derive(Debug)]

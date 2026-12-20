@@ -34,10 +34,29 @@ pub(crate) fn lockfile() -> Result<PathBuf, Failure> {
     Ok(manifest.with_file_name("Cargo.lock"))
 }
 
-/// The wasm files in cargo's `compiler-artifact` messages.
-fn wasm_artifacts(line: &str) -> Vec<PathBuf> {
+/// The package name in a cargo `package_id`: `path+file:///w/app#0.1.0` (the folder's name, when the package is
+/// named like its folder), `registry+https://host/index#serde@1.0.0`, or the old `app 0.1.0 (path+file:///w/app)`.
+fn package_name(id: &str) -> Option<&str> {
+    let Some((source, version)) = id.rsplit_once('#') else { return id.split_once(' ').map(|(name, _)| name) };
+    match version.split_once('@') {
+        Some((name, _)) => Some(name),
+        None => source.split('?').next()?.trim_end_matches('/').rsplit('/').next(),
+    }
+}
+
+/// The wasm files in a cargo `compiler-artifact` message, only if it is the artifact asked for: the library
+/// (`cdylib`) of `package`, or its binary `bin`. What a dependency built, or the package's other targets, is not it.
+fn wasm_artifacts(line: &str, package: &str, bin: Option<&str>) -> Vec<PathBuf> {
     let Ok(message) = serde_json::from_str::<Value>(line) else { return Vec::new() };
-    if message["reason"] != "compiler-artifact" {
+    if message["reason"] != "compiler-artifact" || message["package_id"].as_str().and_then(package_name) != Some(package) {
+        return Vec::new();
+    }
+    let kinds: Vec<&str> = message["target"]["kind"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    let wanted = match bin {
+        Some(bin) => kinds.contains(&"bin") && message["target"]["name"] == bin,
+        None => kinds.contains(&"cdylib"),
+    };
+    if !wanted {
         return Vec::new();
     }
     message["filenames"]
@@ -79,7 +98,7 @@ pub(crate) fn cargo(c: &Compile) -> Result<PathBuf, Failure> {
     if let Some(stdout) = child.stdout.take() {
         for line in BufReader::new(stdout).lines() {
             let line = line.map_err(|e| Failure::new(Code::CargoNotRun, format!("cannot read cargo's output: {e}")))?;
-            wasm.extend(wasm_artifacts(&line));
+            wasm.extend(wasm_artifacts(&line, c.package, c.bin));
         }
     }
     let status = child.wait().map_err(|e| Failure::new(Code::CargoNotRun, format!("cannot wait for cargo: {e}")))?;
@@ -98,7 +117,10 @@ pub(crate) fn cargo(c: &Compile) -> Result<PathBuf, Failure> {
         [one] => Err(Failure::new(Code::NoWasm, format!("cargo reported {} and there is no such file", one.display()))),
         [] => Err(Failure::new(
             Code::NoWasm,
-            format!("cargo built {} for {TARGET} and reported no wasm file: is it a `cdylib` (or `--bin`)?", c.package),
+            format!(
+                "cargo built {} for {TARGET} and reported no wasm file of its own: is its library a `cdylib` (or name a binary with --bin)?",
+                c.package
+            ),
         )),
         many => Err(Failure::new(
             Code::NoWasm,
@@ -163,18 +185,50 @@ pub(crate) fn wasm_opt(module: &Path, level: &str, keep_names: bool) -> Result<(
 mod tests {
     use std::path::PathBuf;
 
-    use super::wasm_artifacts;
+    use super::{package_name, wasm_artifacts};
+
+    const NONE: [PathBuf; 0] = [];
+
+    fn message(id: &str, kind: &str, name: &str) -> String {
+        format!(
+            r#"{{"reason":"compiler-artifact","package_id":"{id}","target":{{"kind":["{kind}"],"name":"{name}"}},"filenames":["/t/a.d","/t/a.wasm"],"fresh":true}}"#
+        )
+    }
 
     #[test]
-    fn reads_the_wasm_of_an_artifact_message() {
-        let line = r#"{"reason":"compiler-artifact","package_id":"x","filenames":["/t/a.d","/t/a.wasm"],"fresh":true}"#;
-        assert_eq!(wasm_artifacts(line), [PathBuf::from("/t/a.wasm")]);
+    fn reads_the_name_of_every_form_of_package_id() {
+        assert_eq!(package_name("path+file:///w/app#0.1.0"), Some("app"));
+        assert_eq!(package_name("path+file:///w/dir#app@0.1.0"), Some("app"));
+        assert_eq!(package_name("registry+https://github.com/rust-lang/crates.io-index#serde@1.0.0"), Some("serde"));
+        assert_eq!(package_name("git+https://host/org/repo?rev=abc#app@0.2.0"), Some("app"));
+        assert_eq!(package_name("git+https://host/org/app?rev=abc#0.2.0"), Some("app"));
+        assert_eq!(package_name("app 0.1.0 (path+file:///w/app)"), Some("app"));
+        assert_eq!(package_name("nonsense"), None);
+    }
+
+    #[test]
+    fn reads_the_wasm_of_the_asked_for_library() {
+        let line = message("path+file:///w/app#0.1.0", "cdylib", "app");
+        assert_eq!(wasm_artifacts(&line, "app", None), [PathBuf::from("/t/a.wasm")]);
+    }
+
+    #[test]
+    fn a_dependency_or_another_target_is_not_the_asked_for_artifact() {
+        let dep = message("path+file:///w/dep#0.1.0", "cdylib", "dep");
+        assert_eq!(wasm_artifacts(&dep, "app", None), NONE);
+        let bin = message("path+file:///w/app#0.1.0", "bin", "tool");
+        assert_eq!(wasm_artifacts(&bin, "app", None), NONE);
+        let lib = message("path+file:///w/app#0.1.0", "cdylib", "app");
+        assert_eq!(wasm_artifacts(&lib, "app", Some("app")), NONE);
+        assert_eq!(wasm_artifacts(&bin, "app", Some("tool")), [PathBuf::from("/t/a.wasm")]);
+        assert_eq!(wasm_artifacts(&bin, "app", Some("other")), NONE);
     }
 
     #[test]
     fn other_messages_and_other_files_are_not_wasm() {
-        assert_eq!(wasm_artifacts(r#"{"reason":"build-finished","success":true}"#), Vec::<PathBuf>::new());
-        assert_eq!(wasm_artifacts(r#"{"reason":"compiler-artifact","filenames":["/t/liba.rlib"]}"#), Vec::<PathBuf>::new());
-        assert_eq!(wasm_artifacts("not json"), Vec::<PathBuf>::new());
+        assert_eq!(wasm_artifacts(r#"{"reason":"build-finished","success":true}"#, "app", None), NONE);
+        let rlib = r#"{"reason":"compiler-artifact","package_id":"path+file:///w/app#0.1.0","target":{"kind":["cdylib"],"name":"app"},"filenames":["/t/liba.rlib"]}"#;
+        assert_eq!(wasm_artifacts(rlib, "app", None), NONE);
+        assert_eq!(wasm_artifacts("not json", "app", None), NONE);
     }
 }

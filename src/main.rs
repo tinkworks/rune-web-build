@@ -9,7 +9,7 @@ mod report;
 mod tools;
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
@@ -29,9 +29,11 @@ struct Cli {
 enum Command {
     /// Compile a package for the browser, run wasm-bindgen, optionally wasm-opt, then gzip and brotli.
     ///
-    /// Run it in the package's workspace: cargo picks that folder's toolchain and Cargo.lock. It downloads
-    /// nothing; a missing or wrong wasm-bindgen or wasm-opt is an error that says what to install. The bundle
-    /// is written to a temporary folder and renamed, so a failed build leaves no bundle.
+    /// Run it in the package's workspace: cargo picks that folder's toolchain and Cargo.lock, and may fetch
+    /// the crates the lockfile names. The tool never downloads wasm-bindgen or wasm-opt: a missing or wrong one
+    /// is an error that says what to install. The bundle is written to a temporary folder and renamed. Once the
+    /// arguments are accepted, the earlier bundle this tool wrote is removed first, so a build that fails
+    /// leaves no bundle (a folder this tool did not write is never touched). One build at a time per --out.
     Build(BuildArgs),
 }
 
@@ -59,7 +61,7 @@ struct BuildArgs {
     #[arg(long, value_name = "LEVEL", default_value = "none", value_parser = ["none", "z", "s", "1", "2", "3", "4"])]
     opt: String,
     /// The file name wasm-bindgen gives its output (default: the module's)
-    #[arg(long)]
+    #[arg(long, value_parser = file_name)]
     name: Option<String>,
     /// Keep the function names in the module (wasm-bindgen's name section; wasm-opt's `-g`)
     #[arg(long)]
@@ -69,7 +71,18 @@ struct BuildArgs {
     json: bool,
 }
 
+/// `--name` becomes file names inside the bundle, so it is one plain name: no separator, and no leading dot
+/// (a hidden file, `..`) or dash (read as an option by wasm-bindgen).
+fn file_name(name: &str) -> Result<String, String> {
+    if name.is_empty() || name.contains(['/', '\\']) || name.starts_with(['.', '-']) {
+        return Err(format!("{name:?} must be one file name: not empty, no / or \\, and not starting with . or -"));
+    }
+    Ok(name.to_string())
+}
+
 fn build(args: &BuildArgs) -> Result<Report, Failure> {
+    // First, so that whatever fails below leaves no earlier bundle that looks like this build's.
+    let staging = bundle::Staging::begin(&args.out)?;
     let lock_path = build::lockfile()?;
     let lock =
         fs::read_to_string(&lock_path).map_err(|e| Failure::new(Code::NoInput, format!("cannot read {}: {e}", lock_path.display())))?;
@@ -94,7 +107,6 @@ fn build(args: &BuildArgs) -> Result<Report, Failure> {
         tools::check_wasm_opt()?;
     }
 
-    let staging = bundle::Staging::begin(&args.out)?;
     let mut steps = Vec::new();
 
     let start = Instant::now();
@@ -112,6 +124,7 @@ fn build(args: &BuildArgs) -> Result<Report, Failure> {
         .clone()
         .or_else(|| wasm.file_stem().map(|s| s.to_string_lossy().into_owned()))
         .unwrap_or_else(|| args.package.replace('-', "_"));
+    file_name(&name).map_err(|e| Failure::new(Code::BindgenFailed, format!("the module's name: {e}")))?;
     let start = Instant::now();
     let module = build::bindgen(&wasm, staging.dir(), &name, args.names)?;
     steps.push(Step { name: "wasm-bindgen", time: Some(start.elapsed()), note: format!("{bindgen_version}, the lockfile's") });
@@ -143,6 +156,10 @@ fn build(args: &BuildArgs) -> Result<Report, Failure> {
         ),
     });
 
+    let module_name = format!("{name}_bg.wasm");
+    if !files.iter().any(|f| f.path == Path::new(&module_name)) {
+        return Err(Failure::new(Code::BindgenFailed, format!("{module_name} is not among the compressed files of the bundle")));
+    }
     staging.publish()?;
     Ok(Report {
         package: args.package.clone(),

@@ -1,8 +1,8 @@
 //! The output folder, written whole or not at all. A build works in `<out>.partial` and renames it to `<out>`
-//! only when every step is done. Before it starts, the earlier bundle is removed, so a failed build leaves
-//! no folder, never an old bundle that looks like this build's.
+//! only when every step is done. Before it checks anything, the earlier bundle is removed, so a failed build
+//! leaves no folder, never an old bundle that looks like this build's. One build at a time holds `<out>.lock`.
 
-use std::fs;
+use std::fs::{self, File, TryLockError};
 use std::path::{Path, PathBuf};
 
 use crate::failure::{Code, Failure};
@@ -11,6 +11,8 @@ use crate::failure::{Code, Failure};
 pub(crate) const MARKER: &str = ".rune-web-build";
 
 pub(crate) struct Staging {
+    /// Holds the advisory lock on `<out>.lock` until the build ends; closing it releases the lock.
+    _lock: File,
     partial: PathBuf,
     out: PathBuf,
     published: bool,
@@ -41,12 +43,35 @@ fn removable(dir: &Path) -> Result<bool, Failure> {
 }
 
 impl Staging {
-    /// Clears the earlier bundle and any left-over partial one, and makes an empty partial folder.
+    /// Takes the lock on `out`, clears the earlier bundle and any left-over partial one, and makes an empty
+    /// partial folder. Another build holding the lock is an error; so is a folder that is not ours.
     pub(crate) fn begin(out: &Path) -> Result<Self, Failure> {
         let name = out.file_name().ok_or_else(|| Failure::new(Code::NotOurs, format!("--out {} names no folder", out.display())))?;
-        let mut partial_name = name.to_os_string();
-        partial_name.push(".partial");
-        let partial = out.with_file_name(partial_name);
+        let beside = |suffix: &str| {
+            let mut n = name.to_os_string();
+            n.push(suffix);
+            out.with_file_name(n)
+        };
+        let partial = beside(".partial");
+        let lock_path = beside(".lock");
+        if let Some(parent) = lock_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| io("cannot create", parent, &e))?;
+        }
+        let lock = File::create(&lock_path).map_err(|e| io("cannot write", &lock_path, &e))?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => {
+                return Err(Failure::new(
+                    Code::Busy,
+                    format!(
+                        "another build is writing to {} (it holds {}); wait for it, or choose another --out",
+                        out.display(),
+                        lock_path.display()
+                    ),
+                ));
+            }
+            Err(TryLockError::Error(e)) => return Err(io("cannot lock", &lock_path, &e)),
+        }
         let have_out = removable(out)?;
         let have_partial = removable(&partial)?;
         if have_out {
@@ -56,7 +81,7 @@ impl Staging {
             fs::remove_dir_all(&partial).map_err(|e| io("cannot remove", &partial, &e))?;
         }
         fs::create_dir_all(&partial).map_err(|e| io("cannot create", &partial, &e))?;
-        let staging = Self { partial, out: out.to_path_buf(), published: false };
+        let staging = Self { _lock: lock, partial, out: out.to_path_buf(), published: false };
         let marker = staging.partial.join(MARKER);
         fs::write(&marker, concat!("rune-web-build ", env!("CARGO_PKG_VERSION"), "\n")).map_err(|e| io("cannot write", &marker, &e))?;
         Ok(staging)

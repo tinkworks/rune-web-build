@@ -47,9 +47,7 @@ impl Sandbox {
 
     /// A cargo whose build writes a wasm file and reports it.
     fn good_cargo(&self) -> &Self {
-        self.cargo(
-            "head -c 300000 /dev/zero > \"$PWD/app.wasm\"; printf '{\"reason\":\"compiler-artifact\",\"filenames\":[\"%s/app.wasm\"],\"fresh\":false}\\n' \"$PWD\"",
-        )
+        self.cargo(&artifact(APP, "cdylib", "app", "app.wasm"))
     }
 
     fn good_bindgen(&self) -> &Self {
@@ -76,11 +74,33 @@ cp \"$1\" \"$dir/${name}_bg.wasm\"; printf 'export {};\\n' > \"$dir/$name.js\"",
         self.proj().join("web")
     }
 
+    /// An earlier bundle of ours, as a build before this one would have left it.
+    fn old_bundle(&self) {
+        fs::create_dir_all(self.out_dir()).expect("make old bundle");
+        fs::write(self.out_dir().join(".rune-web-build"), "old\n").expect("mark old bundle");
+        fs::write(self.out_dir().join("app_bg.wasm"), "old").expect("write old module");
+    }
+
+    /// A cargo that reports `artifacts` (made with [`artifact`]) and writes each file it names.
+    fn cargo_reporting(&self, artifacts: &[String]) -> &Self {
+        self.cargo(&artifacts.join("; "))
+    }
+
     fn nothing_left_behind(&self) {
         assert!(!self.out_dir().exists(), "no bundle may exist");
         assert!(!self.proj().join("web.partial").exists(), "no partial bundle may exist");
     }
 }
+
+/// A shell snippet for a fake cargo: writes `file` and reports a `compiler-artifact` message for it.
+fn artifact(package_id: &str, kind: &str, name: &str, file: &str) -> String {
+    format!(
+        "head -c 300000 /dev/zero > \"$PWD/{file}\"; printf '%s\\n' '{{\"reason\":\"compiler-artifact\",\"package_id\":\"{package_id}\",\"target\":{{\"kind\":[\"{kind}\"],\"crate_types\":[\"{kind}\"],\"name\":\"{name}\"}},\"filenames\":[\"'\"$PWD\"'/{file}\"]}}'"
+    )
+}
+
+const APP: &str = "path+file:///w/app#0.1.0";
+const DEP: &str = "path+file:///w/dep#dep@0.3.0";
 
 fn stderr(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
@@ -103,25 +123,30 @@ fn doing_nothing_is_not_a_pass() {
 #[test]
 fn no_manifest_is_exit_3() {
     let sb = Sandbox::new("no-manifest");
+    sb.old_bundle();
     sb.fake("cargo", "echo 'could not find Cargo.toml' >&2; exit 101");
     let out = sb.run(&["build", "-p", "app", "--out", "web"], false);
     assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
     assert!(stderr(&out).contains("no Cargo.toml"));
+    sb.nothing_left_behind();
 }
 
 #[test]
 fn an_unreadable_lockfile_is_exit_3() {
     let sb = Sandbox::new("no-lock");
+    sb.old_bundle();
     sb.good_cargo().good_bindgen();
     fs::remove_file(sb.proj().join("Cargo.lock")).expect("remove lock");
     let out = sb.run(&["build", "-p", "app", "--out", "web"], true);
     assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
     assert!(stderr(&out).contains("cannot read"));
+    sb.nothing_left_behind();
 }
 
 #[test]
 fn a_lockfile_without_wasm_bindgen_is_exit_4() {
     let sb = Sandbox::new("lock-without");
+    sb.old_bundle();
     sb.good_cargo().good_bindgen();
     fs::write(sb.proj().join("Cargo.lock"), "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n").expect("write lock");
     let out = sb.run(&["build", "-p", "app", "--out", "web"], true);
@@ -133,6 +158,7 @@ fn a_lockfile_without_wasm_bindgen_is_exit_4() {
 #[test]
 fn no_wasm_bindgen_on_path_is_exit_5_and_says_what_to_install() {
     let sb = Sandbox::new("bindgen-missing");
+    sb.old_bundle();
     sb.good_cargo();
     let out = sb.run(&["build", "-p", "app", "--out", "web"], false);
     assert_eq!(out.status.code(), Some(5), "{}", stderr(&out));
@@ -143,11 +169,13 @@ fn no_wasm_bindgen_on_path_is_exit_5_and_says_what_to_install() {
 #[test]
 fn another_wasm_bindgen_version_is_exit_6_and_cargo_never_runs() {
     let sb = Sandbox::new("bindgen-version");
+    sb.old_bundle();
     sb.cargo("touch \"$PWD/cargo-ran\"").fake("wasm-bindgen", "echo 'wasm-bindgen 0.2.100'");
     let out = sb.run(&["build", "-p", "app", "--out", "web"], true);
     assert_eq!(out.status.code(), Some(6), "{}", stderr(&out));
     assert!(stderr(&out).contains("wasm-bindgen 0.2.100") && stderr(&out).contains("--version 0.2.129"));
     assert!(!sb.proj().join("cargo-ran").exists(), "a wrong wasm-bindgen must stop the build before cargo");
+    sb.nothing_left_behind();
 }
 
 #[test]
@@ -176,9 +204,11 @@ fn a_cargo_that_wrote_no_wasm_is_exit_8() {
 #[test]
 fn a_reported_wasm_that_is_not_there_is_exit_8() {
     let sb = Sandbox::new("gone-wasm");
-    sb.cargo("printf '{\"reason\":\"compiler-artifact\",\"filenames\":[\"/nowhere/app.wasm\"]}\\n'").good_bindgen();
+    sb.old_bundle();
+    sb.cargo(&format!("printf '%s\\n' '{{\"reason\":\"compiler-artifact\",\"package_id\":\"{APP}\",\"target\":{{\"kind\":[\"cdylib\"],\"name\":\"app\"}},\"filenames\":[\"/nowhere/app.wasm\"]}}'")).good_bindgen();
     let out = sb.run(&["build", "-p", "app", "--out", "web"], true);
     assert_eq!(out.status.code(), Some(8), "{}", stderr(&out));
+    sb.nothing_left_behind();
 }
 
 #[test]
@@ -196,15 +226,18 @@ fn a_failing_wasm_bindgen_is_exit_9() {
 #[test]
 fn a_wasm_bindgen_that_writes_no_module_is_exit_9() {
     let sb = Sandbox::new("bindgen-empty");
+    sb.old_bundle();
     sb.good_cargo().fake("wasm-bindgen", "if [ \"$1\" = --version ]; then echo 'wasm-bindgen 0.2.129'; fi");
     let out = sb.run(&["build", "-p", "app", "--out", "web"], true);
     assert_eq!(out.status.code(), Some(9), "{}", stderr(&out));
     assert!(stderr(&out).contains("wrote no"));
+    sb.nothing_left_behind();
 }
 
 #[test]
 fn wasm_opt_asked_for_and_missing_is_exit_10() {
     let sb = Sandbox::new("opt-missing");
+    sb.old_bundle();
     sb.good_cargo().good_bindgen();
     let out = sb.run(&["build", "-p", "app", "--out", "web", "--opt", "z"], true);
     assert_eq!(out.status.code(), Some(10), "{}", stderr(&out));
@@ -215,10 +248,12 @@ fn wasm_opt_asked_for_and_missing_is_exit_10() {
 #[test]
 fn another_wasm_opt_release_is_exit_11() {
     let sb = Sandbox::new("opt-version");
+    sb.old_bundle();
     sb.good_cargo().good_bindgen().fake("wasm-opt", "echo 'wasm-opt version 119 (version_119)'");
     let out = sb.run(&["build", "-p", "app", "--out", "web", "--opt", "z"], true);
     assert_eq!(out.status.code(), Some(11), "{}", stderr(&out));
     assert!(stderr(&out).contains("version 126"));
+    sb.nothing_left_behind();
 }
 
 #[test]
@@ -343,4 +378,154 @@ level=$1; while [ $# -gt 3 ]; do shift; done; echo \"$level\" > \"$OPT_LOG\"; cp
     let report: Value = serde_json::from_slice(&out.stdout).expect("stdout is JSON");
     assert_eq!(report["wasm_bindgen"], "0.2.129");
     assert_eq!(report["profile"], "release");
+}
+
+// Rule: the module is the artifact of the package and target that were asked for, never one of a dependency.
+
+fn bundle_modules(sb: &Sandbox) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(sb.out_dir())
+        .expect("read bundle")
+        .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with("_bg.wasm"))
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn a_dependency_that_is_a_cdylib_is_not_the_apps_module() {
+    let sb = Sandbox::new("dep-only");
+    sb.cargo_reporting(&[artifact(DEP, "cdylib", "dep", "dep.wasm"), artifact(APP, "lib", "app", "libapp.rlib")]).good_bindgen();
+    sb.old_bundle();
+    let out = sb.run(&["build", "-p", "app", "--out", "web"], true);
+    assert_eq!(out.status.code(), Some(8), "{}", stderr(&out));
+    assert!(stderr(&out).contains("reported no wasm file of its own"), "{}", stderr(&out));
+    sb.nothing_left_behind();
+}
+
+#[test]
+fn a_cdylib_app_with_a_cdylib_dependency_builds_the_apps_module() {
+    let sb = Sandbox::new("app-and-dep");
+    sb.cargo_reporting(&[artifact(DEP, "cdylib", "dep", "dep.wasm"), artifact(APP, "cdylib", "app", "app.wasm")]).good_bindgen();
+    let out = sb.run(&["build", "-p", "app", "--out", "web"], true);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(bundle_modules(&sb), ["app_bg.wasm"]);
+}
+
+#[test]
+fn a_package_whose_name_starts_like_another_is_not_it() {
+    let sb = Sandbox::new("prefix-name");
+    sb.cargo_reporting(&[artifact("path+file:///w/app-extra#0.1.0", "cdylib", "app_extra", "app_extra.wasm")]).good_bindgen();
+    let out = sb.run(&["build", "-p", "app", "--out", "web"], true);
+    assert_eq!(out.status.code(), Some(8), "{}", stderr(&out));
+}
+
+#[test]
+fn a_binary_builds_beside_a_cdylib_library_of_the_same_package() {
+    let sb = Sandbox::new("bin-and-lib");
+    sb.cargo_reporting(&[
+        artifact(APP, "cdylib", "app", "app.wasm"),
+        artifact(APP, "bin", "tool", "tool.wasm"),
+        artifact(DEP, "bin", "tool", "deptool.wasm"),
+        artifact(APP, "bin", "other", "other.wasm"),
+    ])
+    .good_bindgen();
+    let out = sb.run(&["build", "-p", "app", "--bin", "tool", "--out", "web"], true);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(bundle_modules(&sb), ["tool_bg.wasm"]);
+}
+
+#[test]
+fn a_library_build_ignores_the_packages_binaries() {
+    let sb = Sandbox::new("lib-and-bin");
+    sb.cargo_reporting(&[artifact(APP, "bin", "tool", "tool.wasm"), artifact(APP, "cdylib", "app", "app.wasm")]).good_bindgen();
+    let out = sb.run(&["build", "-p", "app", "--out", "web"], true);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(bundle_modules(&sb), ["app_bg.wasm"]);
+}
+
+#[test]
+fn an_old_style_package_id_is_read_too() {
+    let sb = Sandbox::new("old-id");
+    sb.cargo_reporting(&[artifact("app 0.1.0 (path+file:///w/app)", "cdylib", "app", "app.wasm")]).good_bindgen();
+    let out = sb.run(&["build", "-p", "app", "--out", "web"], true);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+}
+
+// Rule: `--name` is one plain file name, and the module is among the files that were compressed.
+
+#[test]
+fn a_name_that_is_not_one_plain_file_name_is_refused_before_anything_is_touched() {
+    for bad in ["../../x", "a/b", "a\\b", ".hidden", "-x", ""] {
+        let sb = Sandbox::new("bad-name");
+        sb.good_cargo().good_bindgen();
+        sb.old_bundle();
+        let out = sb.run(&["build", "-p", "app", "--out", "web", &format!("--name={bad}")], true);
+        assert_eq!(out.status.code(), Some(2), "name {bad:?}: {}", stderr(&out));
+        assert!(stderr(&out).contains("--name"), "name {bad:?}: {}", stderr(&out));
+        assert!(sb.out_dir().join("app_bg.wasm").is_file(), "usage errors leave the earlier bundle alone");
+        assert!(!sb.root.join("x_bg.wasm").exists() && !sb.root.join("proj/x_bg.wasm").exists());
+    }
+}
+
+#[test]
+fn a_module_that_is_not_in_the_compressed_files_is_exit_9() {
+    let sb = Sandbox::new("module-link");
+    sb.good_cargo().fake(
+        "wasm-bindgen",
+        "if [ \"$1\" = --version ]; then echo 'wasm-bindgen 0.2.129'; exit 0; fi
+while [ $# -gt 1 ]; do case \"$1\" in --out-dir) dir=$2;; --out-name) name=$2;; esac; shift; done
+ln -s \"$1\" \"$dir/${name}_bg.wasm\"; printf 'export {};\\n' > \"$dir/$name.js\"",
+    );
+    sb.old_bundle();
+    let out = sb.run(&["build", "-p", "app", "--out", "web"], true);
+    assert_eq!(out.status.code(), Some(9), "{}", stderr(&out));
+    sb.nothing_left_behind();
+}
+
+// Rule: one build at a time writes to one `--out`.
+
+#[test]
+fn a_second_build_to_the_same_out_is_exit_15_and_the_first_finishes() {
+    let sb = Sandbox::new("two-builds");
+    // The first build's cargo says it is running through one named pipe and waits on another to go on.
+    sb.cargo(&format!("echo up > \"$PWD/started\"; read go < \"$PWD/release\"; {}", artifact(APP, "cdylib", "app", "app.wasm")))
+        .good_bindgen();
+    for pipe in ["started", "release"] {
+        let made = Command::new("mkfifo").arg(sb.proj().join(pipe)).status().expect("run mkfifo");
+        assert!(made.success(), "mkfifo {pipe}");
+    }
+    let path = format!("{}:/usr/bin:/bin", sb.root.join("bin").display());
+    let mut first = Command::new(BIN)
+        .args(["build", "-p", "app", "--out", "web"])
+        .current_dir(sb.proj())
+        .env("PATH", &path)
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("start the first build");
+    fs::read_to_string(sb.proj().join("started")).expect("wait for the first build's cargo");
+    assert!(sb.proj().join("web.partial").exists(), "the first build holds the folder");
+    let second = sb.run(&["build", "-p", "app", "--out", "web"], true);
+    assert_eq!(second.status.code(), Some(15), "{}", stderr(&second));
+    assert!(stderr(&second).contains("another build"), "{}", stderr(&second));
+    fs::write(sb.proj().join("release"), "go\n").expect("let the first build go on");
+    assert!(first.wait().expect("wait").success(), "the first build must finish");
+    assert_eq!(bundle_modules(&sb), ["app_bg.wasm"]);
+    assert!(sb.out_dir().join("app_bg.wasm.br").is_file());
+}
+
+#[test]
+fn builds_to_different_folders_do_not_wait_for_each_other() {
+    let sb = Sandbox::new("two-folders");
+    sb.good_cargo().good_bindgen();
+    assert_eq!(sb.run(&["build", "-p", "app", "--out", "one"], true).status.code(), Some(0));
+    assert_eq!(sb.run(&["build", "-p", "app", "--out", "two"], true).status.code(), Some(0));
+}
+
+#[test]
+fn help_does_not_say_the_tool_downloads_nothing() {
+    let out = Command::new(BIN).args(["build", "--help"]).output().expect("run");
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(!text.contains("downloads nothing"), "cargo may fetch crates: {text}");
+    assert!(text.contains("never downloads wasm-bindgen"), "{text}");
 }
