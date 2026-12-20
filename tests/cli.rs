@@ -409,6 +409,13 @@ fn the_real_wasm_opt_shrinks_a_real_module() {
         assert_eq!(report["module_bytes_after_wasm_opt"], module.len());
         let before = report["module_bytes_before_wasm_opt"].as_u64().expect("size before");
         assert!((module.len() as u64) < before, "{args:?}: {} bytes, {before} before", module.len());
+        // An engine's own judgment: wasm-opt rewrote the module, so its word is not enough.
+        let valid = Command::new("node")
+            .args(["-e", "process.exit(WebAssembly.validate(require('fs').readFileSync(process.argv[1])) ? 0 : 1)"])
+            .arg(out_dir.join("hello_bg.wasm"))
+            .status()
+            .expect("run node");
+        assert!(valid.success(), "{args:?}: not a valid module");
         // The custom section with the function names: the length of its name, then its name.
         module.windows(5).any(|w| w == b"\x04name")
     };
@@ -561,26 +568,27 @@ struct Held {
     release: PathBuf,
 }
 
-impl Held {
-    /// Goes in front of what a fake program does.
-    const HOLD: &str = "if [ -n \"$HOLD\" ]; then echo up > \"$PWD/started\"; read go < \"$PWD/release\"; fi";
+/// Goes in front of what the fake program `at` does: there a build started with [`Held::start`]`(_, at)` stops.
+fn hold(at: &str) -> String {
+    format!("if [ \"$HOLD\" = {at} ]; then echo up > \"$PWD/{at}.started\"; read go < \"$PWD/{at}.release\"; fi")
+}
 
-    fn start(sb: &Sandbox) -> Self {
-        for pipe in ["started", "release"] {
-            let made = Command::new("mkfifo").arg(sb.proj().join(pipe)).status().expect("run mkfifo");
-            assert!(made.success(), "mkfifo {pipe}");
-        }
+impl Held {
+    fn start(sb: &Sandbox, at: &str) -> Self {
+        let [started, release] = ["started", "release"].map(|pipe| sb.proj().join(format!("{at}.{pipe}")));
+        let made = Command::new("mkfifo").args([&started, &release]).status().expect("run mkfifo");
+        assert!(made.success(), "mkfifo for {at}");
         let build = Command::new(BIN)
             .args(["build", "-p", "app", "--out", "web"])
             .current_dir(sb.proj())
             .env("PATH", format!("{}:/usr/bin:/bin", sb.root.join("bin").display()))
-            .env("HOLD", "1")
+            .env("HOLD", at)
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
-            .expect("start the first build");
-        fs::read_to_string(sb.proj().join("started")).expect("wait for the first build");
-        Self { build, release: sb.proj().join("release") }
+            .expect("start the build");
+        fs::read_to_string(started).expect("wait until the build is there");
+        Self { build, release }
     }
 
     /// Kills the build itself. The program it was running goes on, as it does after a real `kill -9`.
@@ -590,16 +598,17 @@ impl Held {
     }
 
     /// Lets the held program go on and waits until it and the build have ended: both hold the other end of stderr.
-    fn finish(mut self) -> bool {
+    /// Returns the build's exit code and what was said.
+    fn finish(mut self) -> (Option<i32>, String) {
         fs::write(&self.release, "go\n").expect("let it go on");
         let mut said = String::new();
         self.build.stderr.take().expect("stderr").read_to_string(&mut said).expect("read stderr");
-        self.build.wait().expect("wait").success()
+        (self.build.wait().expect("wait").code(), said)
     }
 }
 
 fn held_cargo(sb: &Sandbox) {
-    sb.cargo(&format!("{}; {}", Held::HOLD, artifact(APP, "cdylib", "app", "app.wasm"))).good_bindgen();
+    sb.cargo(&format!("{}; {}", hold("cargo"), artifact(APP, "cdylib", "app", "app.wasm"))).good_bindgen();
 }
 
 #[test]
@@ -607,16 +616,16 @@ fn a_second_build_to_the_same_out_is_exit_15_and_the_first_finishes() {
     let sb = Sandbox::new("two-builds");
     held_cargo(&sb);
     symlink("proj", sb.root.join("link")).expect("link the parent folder");
-    let first = Held::start(&sb);
+    let first = Held::start(&sb, "cargo");
     let absolute = sb.out_dir().display().to_string();
-    for same in ["web", "./web/", "../proj/web", "../link/web", &absolute] {
+    for same in ["web", "./web/", "web/.", "../proj/web", "../link/web", &absolute] {
         let second = sb.run(&["build", "-p", "app", "--out", same], true);
         assert_eq!(second.status.code(), Some(15), "{same}: {}", stderr(&second));
         assert!(stderr(&second).contains("another build"), "{same}: {}", stderr(&second));
     }
     let other = sb.run(&["build", "-p", "app", "--out", "other"], true);
     assert_eq!(other.status.code(), Some(0), "another folder beside it is free: {}", stderr(&other));
-    assert!(first.finish(), "the first build must finish");
+    assert_eq!(first.finish().0, Some(0), "the first build must finish");
     assert_eq!(bundle_modules(&sb), ["app_bg.wasm"]);
     assert!(sb.out_dir().join("app_bg.wasm.br").is_file());
 }
@@ -625,7 +634,7 @@ fn a_second_build_to_the_same_out_is_exit_15_and_the_first_finishes() {
 fn a_build_killed_in_cargo_does_not_block_the_next_one() {
     let sb = Sandbox::new("killed-in-cargo");
     held_cargo(&sb);
-    let mut first = Held::start(&sb);
+    let mut first = Held::start(&sb, "cargo");
     first.kill();
     let next = sb.run(&["build", "-p", "app", "--out", "web"], true);
     assert_eq!(next.status.code(), Some(0), "{}", stderr(&next));
@@ -640,8 +649,8 @@ fn a_wasm_bindgen_that_outlives_its_killed_build_keeps_the_folder_until_it_ends(
     sb.good_cargo().good_bindgen();
     let path = sb.root.join("bin/wasm-bindgen");
     let script = fs::read_to_string(&path).expect("read the fake");
-    fs::write(&path, script.replace("while [", &format!("{}\nwhile [", Held::HOLD))).expect("write the fake");
-    let mut first = Held::start(&sb);
+    fs::write(&path, script.replace("while [", &format!("{}\nwhile [", hold("wasm-bindgen")))).expect("write the fake");
+    let mut first = Held::start(&sb, "wasm-bindgen");
     first.kill();
     let during = sb.run(&["build", "-p", "app", "--out", "web"], true);
     assert_eq!(during.status.code(), Some(15), "it still writes there: {}", stderr(&during));
@@ -677,6 +686,111 @@ fn what_a_killed_build_can_leave_is_cleared_by_the_next_one() {
         assert_eq!(out.status.code(), Some(0), "{what}: {}", stderr(&out));
         assert!(!sb.out_dir().join("snippets").exists(), "{what}: nothing of it is in the bundle");
         assert_eq!(beside(&sb), ["web"], "{what}");
+    }
+}
+
+// Rule: a build touches `<out>.partial` only while that is the very folder it has locked.
+
+/// A folder of somebody else, for a fake program to put where the build works.
+fn their_docs(sb: &Sandbox) -> PathBuf {
+    let docs = sb.root.join("docs");
+    fs::create_dir_all(docs.join("sub")).expect("make docs");
+    for file in ["mine", "app.js", "sub/mine2"] {
+        fs::write(docs.join(file), "theirs").expect("write");
+    }
+    docs
+}
+
+/// Puts `swap` (shell, run in `proj/`) into the fake program `at`, then lets that program do `after`.
+fn swapping(sb: &Sandbox, at: &str, swap: &str, after: &str) {
+    let app = artifact(APP, "cdylib", "app", "app.wasm");
+    sb.cargo(&if at == "cargo" { format!("{swap}; {app}; {after}") } else { app }).good_bindgen();
+    sb.fake(
+        "wasm-opt",
+        &format!(
+            "if [ \"$1\" = --version ]; then echo 'wasm-opt version 126 (version_126)'; exit 0; fi
+while [ $# -gt 3 ]; do shift; done; cp \"$1\" \"$3\"; {}",
+            if at == "wasm-opt" { format!("{swap}; {after}") } else { String::new() }
+        ),
+    );
+    if at == "wasm-bindgen" {
+        let path = sb.root.join("bin/wasm-bindgen");
+        let script = fs::read_to_string(&path).expect("read the fake");
+        fs::write(&path, format!("{script}{swap}; {after}\n")).expect("write the fake");
+    }
+}
+
+#[test]
+fn what_is_put_in_the_place_of_the_working_folder_is_never_touched() {
+    // What the swap leaves at `web.partial`, and where what must stay as it is can be found after it.
+    let swaps = [
+        ("a link", "mv web.partial gone; ln -s ../docs web.partial", "docs"),
+        ("a folder", "mv web.partial gone; mv ../docs web.partial", "proj/web.partial"),
+        (
+            "a folder with a sign that says it is ours",
+            "cp web.partial/.rune* ../docs; mv web.partial gone; mv ../docs web.partial",
+            "proj/web.partial",
+        ),
+        ("a link to the folder itself", "mv web.partial gone; ln -s gone web.partial", "proj/gone"),
+    ];
+    for at in ["cargo", "wasm-bindgen", "wasm-opt"] {
+        for (what, swap, kept) in swaps {
+            for (after, code) in [("exit 0", 14), ("exit 1", if at == "cargo" { 1 } else { 14 })] {
+                let case = format!("{what}, in {at}, then {after}");
+                let sb = Sandbox::new("swapped");
+                their_docs(&sb);
+                // What is there right after the swap, in the same words as below.
+                let seen = "ls -laRi web.partial/ | grep -v '\\.\\.$' > seen";
+                swapping(&sb, at, &format!("{swap}; {seen}"), after);
+                let out = sb.run(&["build", "-p", "app", "--out", "web", "--opt", "z"], true);
+                assert_eq!(out.status.code(), Some(code), "{case}: {}", stderr(&out));
+                assert!(stderr(&out).contains("web.partial was moved, removed or replaced"), "{case}: {}", stderr(&out));
+                let now = Command::new("/bin/sh")
+                    .args(["-c", "ls -laRi web.partial/ | grep -v '\\.\\.$'"])
+                    .current_dir(sb.proj())
+                    .output()
+                    .expect("list the folder");
+                assert_eq!(String::from_utf8_lossy(&now.stdout), fs::read_to_string(sb.proj().join("seen")).expect("seen"), "{case}");
+                if what != "a link to the folder itself" {
+                    for file in ["mine", "app.js", "sub/mine2"] {
+                        assert_eq!(fs::read_to_string(sb.root.join(kept).join(file)).expect("theirs"), "theirs", "{case}: {file}");
+                    }
+                }
+                assert!(!sb.out_dir().exists(), "{case}: no bundle");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_build_whose_folder_was_removed_leaves_the_folder_of_the_next_build_alone() {
+    for (removed, remove) in [("the folder", "rm -rf web.partial"), ("all that is in it", "rm web.partial/.rune*")] {
+        for (then, code) in [("", 14), ("if [ \"$HOLD\" = cargo ]; then exit 1; fi", 1)] {
+            let case = format!("{removed} removed, then cargo exits: {then:?}");
+            let sb = Sandbox::new("removed-during-build");
+            sb.cargo(&format!("{}; {}; {then}", hold("cargo"), artifact(APP, "cdylib", "app", "app.wasm"))).good_bindgen();
+            let path = sb.root.join("bin/wasm-bindgen");
+            let script = fs::read_to_string(&path).expect("read the fake");
+            fs::write(&path, format!("{script}\nprintf half > \"$dir/half.js\"; {}\n", hold("wasm-bindgen"))).expect("write the fake");
+
+            let first = Held::start(&sb, "cargo");
+            let gone = Command::new("/bin/sh").args(["-c", remove]).current_dir(sb.proj()).status().expect("remove");
+            assert!(gone.success(), "{case}");
+            let second = Held::start(&sb, "wasm-bindgen");
+            let half = describe(&sb.partial());
+
+            let (ended, said) = first.finish();
+            assert_eq!(ended, Some(code), "{case}: {said}");
+            assert!(said.contains("web.partial was moved, removed or replaced"), "{case}: {said}");
+            assert_eq!(describe(&sb.partial()), half, "{case}: the second build's folder is as it was");
+            assert!(!sb.out_dir().exists(), "{case}: half a bundle must not be published");
+
+            let (ended, said) = second.finish();
+            assert_eq!(ended, Some(0), "{case}: {said}");
+            assert_eq!(bundle_modules(&sb), ["app_bg.wasm"], "{case}");
+            assert!(sb.out_dir().join("half.js.br").is_file(), "{case}: it is the second build's bundle, whole");
+            assert_eq!(beside(&sb), ["web"], "{case}");
+        }
     }
 }
 
@@ -789,6 +903,45 @@ fn something_else_at_the_output_itself_is_exit_14_and_kept() {
         assert_eq!(out.status.code(), Some(14), "{kind}: {}", stderr(&out));
         assert_eq!(beside(sb), ["web"], "{kind}");
     });
+}
+
+#[test]
+fn a_foreign_output_folder_leaves_the_working_folder_as_it_was_too() {
+    for left in ["nothing", SIGN] {
+        let sb = Sandbox::new("foreign-out-and-partial");
+        sb.good_cargo().good_bindgen();
+        for folder in [sb.out_dir(), sb.partial()] {
+            fs::create_dir(folder).expect("make a folder");
+        }
+        fs::write(sb.out_dir().join("notes.txt"), "theirs").expect("write");
+        if left == SIGN {
+            fs::write(sb.partial().join(SIGN), "rune-web-build 0.1.0 is building here\n").expect("write");
+        }
+        let before = (describe(&sb.out_dir()), describe(&sb.partial()));
+        let out = sb.run(&["build", "-p", "app", "--out", "web"], true);
+        assert_eq!(out.status.code(), Some(14), "{left}: {}", stderr(&out));
+        assert_eq!((describe(&sb.out_dir()), describe(&sb.partial())), before, "{left}");
+    }
+}
+
+#[test]
+fn a_link_is_refused_and_a_bundle_replaced_however_the_path_ends() {
+    for end in ["", "/", "/."] {
+        let path = format!("web{end}");
+        let sb = Sandbox::new("path-ends");
+        sb.good_cargo().good_bindgen();
+        sb.old_bundle();
+        let out = sb.run(&["build", "-p", "app", "--out", &path], true);
+        assert_eq!(out.status.code(), Some(0), "{path}: {}", stderr(&out));
+        assert_eq!(beside(&sb), ["web"], "{path}");
+
+        fs::rename(sb.out_dir(), sb.root.join("real")).expect("move the bundle");
+        symlink("../real", sb.out_dir()).expect("link to it");
+        let before = (describe(&sb.out_dir()), describe(&sb.root.join("real")));
+        let out = sb.run(&["build", "-p", "app", "--out", &path], true);
+        assert_eq!(out.status.code(), Some(14), "{path} is a link: {}", stderr(&out));
+        assert_eq!((describe(&sb.out_dir()), describe(&sb.root.join("real"))), before, "{path}");
+    }
 }
 
 #[test]

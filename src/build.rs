@@ -7,6 +7,7 @@ use std::process::{Command, Stdio};
 
 use serde_json::Value;
 
+use crate::bundle::Staging;
 use crate::failure::{Code, Failure};
 
 pub(crate) const TARGET: &str = "wasm32-unknown-unknown";
@@ -147,9 +148,10 @@ pub(crate) fn cargo(c: &Compile) -> Result<PathBuf, Failure> {
     }
 }
 
-/// Runs `wasm-bindgen` on `wasm` into `out_dir` and returns the module it wrote, `<name>_bg.wasm`. `lock` is its
-/// standard input, which it doesn't read ([`crate::bundle::Staging::lock_for_child`]).
-pub(crate) fn bindgen(wasm: &Path, out_dir: &Path, name: &str, keep_names: bool, lock: Stdio) -> Result<PathBuf, Failure> {
+/// Runs `wasm-bindgen` on `wasm` into the working folder and returns the module it wrote, `<name>_bg.wasm`. Its
+/// standard input, which it doesn't read, is the lock ([`Staging::lock_for_child`]).
+pub(crate) fn bindgen(wasm: &Path, staging: &Staging, name: &str, keep_names: bool) -> Result<PathBuf, Failure> {
+    let out_dir = staging.dir();
     let mut cmd = Command::new("wasm-bindgen");
     cmd.args(["--target", "web", "--out-dir"]).arg(out_dir).args(["--out-name", name]);
     if !keep_names {
@@ -157,10 +159,11 @@ pub(crate) fn bindgen(wasm: &Path, out_dir: &Path, name: &str, keep_names: bool,
     }
     let status = cmd
         .arg(wasm)
-        .stdin(lock)
+        .stdin(staging.lock_for_child()?)
         .stdout(Stdio::from(std::io::stderr()))
         .status()
         .map_err(|e| Failure::new(Code::BindgenFailed, format!("cannot run wasm-bindgen: {e}")))?;
+    staging.check()?;
     if !status.success() {
         return Err(Failure::new(Code::BindgenFailed, format!("wasm-bindgen failed ({status})")));
     }
@@ -175,8 +178,8 @@ pub(crate) fn bindgen(wasm: &Path, out_dir: &Path, name: &str, keep_names: bool,
 const WASM_OPT_FEATURES: [&str; 4] =
     ["--enable-bulk-memory", "--enable-nontrapping-float-to-int", "--enable-sign-ext", "--enable-reference-types"];
 
-/// Runs `wasm-opt -O<level>` on `module`, in place. `lock` is as for [`bindgen`].
-pub(crate) fn wasm_opt(module: &Path, level: &str, keep_names: bool, lock: Stdio) -> Result<(), Failure> {
+/// Runs `wasm-opt -O<level>` on `module`, a file in the working folder, in place.
+pub(crate) fn wasm_opt(module: &Path, staging: &Staging, level: &str, keep_names: bool) -> Result<(), Failure> {
     let mut staged = module.as_os_str().to_os_string();
     staged.push(".opt");
     let staged = PathBuf::from(staged);
@@ -190,14 +193,18 @@ pub(crate) fn wasm_opt(module: &Path, level: &str, keep_names: bool, lock: Stdio
         .arg(module)
         .arg("-o")
         .arg(&staged)
-        .stdin(lock)
+        .stdin(staging.lock_for_child()?)
         .stdout(Stdio::from(std::io::stderr()))
         .status()
         .map_err(|e| Failure::new(Code::OptFailed, format!("cannot run wasm-opt: {e}")))?;
+    staging.check()?;
     if !status.success() || !staged.is_file() {
         return Err(Failure::new(Code::OptFailed, format!("wasm-opt -O{level} failed ({status})")));
     }
-    fs::rename(&staged, module).map_err(|e| Failure::new(Code::Io, format!("cannot replace {}: {e}", module.display())))
+    let name = |path: &Path| PathBuf::from(path.file_name().unwrap_or_default());
+    staging.inside(|| {
+        fs::rename(name(&staged), name(module)).map_err(|e| Failure::new(Code::Io, format!("cannot replace {}: {e}", module.display())))
+    })
 }
 
 #[cfg(test)]

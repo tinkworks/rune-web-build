@@ -29,7 +29,8 @@ pub(crate) enum Code {
     OptFailed = 12,
     /// Reading or writing the bundle failed, compression included.
     Io = 13,
-    /// The output folder, or the one a build works in, is something this tool didn't write.
+    /// The output folder, or the one a build works in, is something this tool didn't write, or became so during
+    /// the build.
     NotOurs = 14,
     /// Another build, or a program it started, is writing to the same output folder.
     Busy = 15,

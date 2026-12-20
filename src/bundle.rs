@@ -13,15 +13,30 @@
 //!
 //! Anything else in either place is an error, found before anything is written or removed there.
 //!
+//! Somebody can move, remove or replace either folder while a build runs. So before each write, rename and delete
+//! [`holds`] looks whether the path is still a real folder with the very file in it that this build has open (the
+//! same device and inode, not only the same name). If not, the build stops and leaves what is there as it is.
+//! The look and the act are two steps, since the standard library has no handle on a folder to act through:
+//!
+//! - What this tool itself writes and deletes in a folder goes through [`inside`]: the folder is the current one
+//!   meanwhile, so a link or a folder put at its path in that gap is not followed or emptied.
+//! - The rename to `<out>`, and the removal of the folder once it is empty, go by its path. A swap between the look
+//!   and the rename can publish a wrong folder; it is looked at again afterwards, and then it is an error.
+//! - `wasm-bindgen` and `wasm-opt` get the path. It is looked at just before and just after each of them, so one of
+//!   them can write into a folder that was put there while it ran, and the build then stops.
+//! - If the sign alone is removed and another build takes the same folder in such a gap, one file can be hit.
+//!
 //! The lock is an advisory one on the sign, so it is where the build is: every way to write the same `--out`, a
-//! linked parent folder included, leads to the same file. The system lets go of it when its last holder ends,
+//! linked parent folder included, leads to the same file. Who removes the sign removes the lock with it: another
+//! build can then start, and this one stops at its next look. The system lets go of it when its last holder ends,
 //! however it ends, so a killed build is not in the way of the next one.
 
+use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::{self, Path, PathBuf};
 use std::process::Stdio;
 
 use crate::failure::{Code, Failure};
@@ -38,9 +53,19 @@ pub(crate) const PARTIAL: &str = ".partial";
 pub(crate) struct Staging {
     /// The sign, locked until this and every copy of it is closed.
     sign: File,
+    /// Absolute, so that it is the same path inside [`inside`].
     partial: PathBuf,
     out: PathBuf,
-    published: bool,
+    /// Nothing is left to remove.
+    over: bool,
+}
+
+/// What is at `<out>` before a build.
+enum Earlier {
+    Nothing,
+    Empty,
+    /// A bundle of ours, and its marker.
+    Bundle(File),
 }
 
 fn io(what: &str, path: &Path, e: &io::Error) -> Failure {
@@ -54,6 +79,45 @@ fn present<T>(result: io::Result<T>) -> io::Result<Option<T>> {
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
+}
+
+/// Whether `dir` is a real folder, not a link, and its `file` is the very one that is open as `known`.
+fn holds(dir: &Path, file: &str, known: &File) -> Result<bool, Failure> {
+    let cannot = |e: io::Error| io("cannot read", dir, &e);
+    if !present(fs::symlink_metadata(dir)).map_err(cannot)?.is_some_and(|m| m.is_dir()) {
+        return Ok(false);
+    }
+    let Some(there) = present(fs::symlink_metadata(dir.join(file))).map_err(cannot)? else { return Ok(false) };
+    let known = known.metadata().map_err(cannot)?;
+    Ok((there.dev(), there.ino()) == (known.dev(), known.ino()))
+}
+
+/// An error unless `dir` [`holds`] `file`.
+fn still(dir: &Path, file: &str, known: &File) -> Result<(), Failure> {
+    if holds(dir, file, known)? {
+        return Ok(());
+    }
+    Err(Failure::new(
+        Code::NotOurs,
+        format!("{} was moved, removed or replaced while this build used it; what is there now is left as it is", dir.display()),
+    ))
+}
+
+/// Does `work` with the folder `dir` as the current one, if it [`holds`] `file`. A path without a folder then leads
+/// into that very folder, whatever is put at `dir` meanwhile. The current folder is the whole process's: nothing
+/// else may run beside it.
+fn inside<T>(dir: &Path, file: &str, known: &File, work: impl FnOnce() -> Result<T, Failure>) -> Result<T, Failure> {
+    still(dir, file, known)?;
+    let start = env::current_dir().map_err(|e| Failure::new(Code::Io, format!("cannot find the current folder: {e}")))?;
+    env::set_current_dir(dir).map_err(|e| io("cannot enter", dir, &e))?;
+    // Entering follows a link, so look at what was entered, and that it is still what is at the path.
+    let done = match holds(Path::new("."), file, known) {
+        Ok(true) => still(dir, file, known).and_then(|()| work()),
+        Ok(false) => still(dir, file, known).and_then(|()| Err(Failure::new(Code::NotOurs, format!("{} keeps changing", dir.display())))),
+        Err(e) => Err(e),
+    };
+    env::set_current_dir(&start).map_err(|e| io("cannot go back to", &start, &e))?;
+    done
 }
 
 /// The names in the real folder `dir`. `None` when there is nothing there; a link or a file is `Code::NotOurs`.
@@ -93,36 +157,50 @@ fn start_of(path: &Path, options: &OpenOptions) -> Result<Option<(File, Vec<u8>)
     Ok(Some((file, start)))
 }
 
-/// Whether `<out>` is there and ours to replace. Absent is `false`; somebody else's is an error.
-fn replaceable(out: &Path) -> Result<bool, Failure> {
-    let Some(names) = names(out)? else { return Ok(false) };
-    if names.is_empty() {
-        return Ok(true);
-    }
-    match start_of(&out.join(MARKER), OpenOptions::new().read(true))? {
-        Some((_, start)) if start == OURS.as_bytes() => Ok(true),
-        _ => Err(not_ours(out, MARKER)),
-    }
-}
-
-/// Removes what is in `dir` except the file `last`.
-fn clear(dir: &Path, last: &str) -> io::Result<()> {
-    for entry in present(fs::read_dir(dir))?.into_iter().flatten() {
-        let entry = entry?;
-        if entry.file_name() != last {
-            let gone = if entry.file_type()?.is_dir() { fs::remove_dir_all(entry.path()) } else { fs::remove_file(entry.path()) };
-            present(gone)?;
+/// What is at `<out>`. Somebody else's is an error.
+fn earlier(out: &Path) -> Result<Earlier, Failure> {
+    loop {
+        let Some(mut inside) = names(out)? else { return Ok(Earlier::Nothing) };
+        if inside.is_empty() {
+            return Ok(Earlier::Empty);
+        }
+        if let Some((marker, start)) = start_of(&out.join(MARKER), OpenOptions::new().read(true))?
+            && start == OURS.as_bytes()
+        {
+            return Ok(Earlier::Bundle(marker));
+        }
+        // Another build may be removing its earlier bundle right now; then this is not what was there.
+        let mut now = names(out)?.unwrap_or_default();
+        inside.sort();
+        now.sort();
+        if inside == now {
+            return Err(not_ours(out, MARKER));
         }
     }
-    Ok(())
 }
 
-/// Removes a folder of ours. `last`, the file that says it is ours, goes last: a build killed in here leaves a
-/// folder the next one still knows, or an empty one.
-fn discard(dir: &Path, last: &str) -> io::Result<()> {
-    clear(dir, last)?;
-    present(fs::remove_file(dir.join(last)))?;
-    present(fs::remove_dir(dir)).map(drop)
+/// Removes what is in the folder `dir` except `last`, the file open as `known` that says the folder is ours.
+fn clear(dir: &Path, last: &str, known: &File) -> Result<(), Failure> {
+    let cannot = |e: io::Error| io("cannot clear", dir, &e);
+    inside(dir, last, known, || {
+        for entry in fs::read_dir(".").map_err(cannot)? {
+            let entry = entry.map_err(cannot)?;
+            let name = entry.file_name();
+            if name != last {
+                let folder = entry.file_type().map_err(cannot)?.is_dir();
+                still(dir, last, known)?;
+                present(if folder { fs::remove_dir_all(&name) } else { fs::remove_file(&name) }).map_err(cannot)?;
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Empties a folder of ours. `last` goes last: a build killed in here leaves a folder the next one still knows, or
+/// an empty one. The caller removes the empty folder: that fails for a link, and for a folder with something in it.
+fn empty(dir: &Path, last: &str, known: &File) -> Result<(), Failure> {
+    clear(dir, last, known)?;
+    inside(dir, last, known, || present(fs::remove_file(last)).map(drop).map_err(|e| io("cannot clear", dir, &e)))
 }
 
 /// Makes the folder `partial`, or takes over the one a killed build left, and returns its sign, locked. Nothing
@@ -170,11 +248,10 @@ fn claim(partial: &Path) -> Result<File, Failure> {
             Err(TryLockError::Error(e)) => return Err(io("cannot lock", &path, &e)),
         }
         // The build that had it may have finished between our open and our lock: then this is not the sign any more.
-        let locked = sign.metadata().map_err(|e| io("cannot read", &path, &e))?;
-        let Some(there) = present(fs::symlink_metadata(&path)).map_err(|e| io("cannot read", &path, &e))? else { continue };
-        if (there.dev(), there.ino()) != (locked.dev(), locked.ino()) {
+        if !holds(partial, SIGN, &sign)? {
             continue;
         }
+        let locked = sign.metadata().map_err(|e| io("cannot read", &path, &e))?;
         if locked.len() == 0 {
             // Made just now, or by a build killed before it wrote this. Such a build had done nothing else.
             if names(partial)?.is_some_and(|n| n.len() > 1) {
@@ -192,54 +269,118 @@ impl Staging {
     /// build has the folder, it is an error and both are as they were.
     pub(crate) fn begin(out: &Path) -> Result<Self, Failure> {
         let name = out.file_name().ok_or_else(|| Failure::new(Code::NotOurs, format!("--out {} names no folder", out.display())))?;
+        // Without what can follow the name: `web/` and `web/.` would lead through a link at `web`.
+        let out = path::absolute(out.with_file_name(name)).map_err(|e| io("cannot find", out, &e))?;
         let mut partial = name.to_os_string();
         partial.push(PARTIAL);
         let partial = out.with_file_name(partial);
+        earlier(&out)?;
         if let Some(parent) = partial.parent() {
             fs::create_dir_all(parent).map_err(|e| io("cannot create", parent, &e))?;
         }
         let sign = claim(&partial).map_err(|mut failure| {
-            if failure.code != Code::Busy as u8 && names(out).is_ok_and(|n| n.is_some()) && replaceable(out).is_ok() {
+            if failure.code != Code::Busy as u8 && matches!(earlier(&out), Ok(Earlier::Empty | Earlier::Bundle(_))) {
                 failure.message.push_str(&format!(". Nothing was changed: {} is still the earlier bundle", out.display()));
             }
             failure
         })?;
-        let staging = Self { sign, partial, out: out.to_path_buf(), published: false };
-        clear(&staging.partial, SIGN).map_err(|e| io("cannot clear", &staging.partial, &e))?;
-        if replaceable(out)? {
-            discard(out, MARKER).map_err(|e| io("cannot remove", out, &e))?;
+        let staging = Self { sign, partial, out, over: false };
+        match staging.prepare() {
+            Ok(()) => Ok(staging),
+            Err(failure) => Err(staging.abandon(failure)),
         }
-        let marker = staging.partial.join(MARKER);
-        fs::write(&marker, concat!("rune-web-build ", env!("CARGO_PKG_VERSION"), "\n")).map_err(|e| io("cannot write", &marker, &e))?;
-        Ok(staging)
+    }
+
+    fn prepare(&self) -> Result<(), Failure> {
+        clear(&self.partial, SIGN, &self.sign)?;
+        let earlier = earlier(&self.out)?;
+        if let Earlier::Bundle(marker) = &earlier {
+            empty(&self.out, MARKER, marker)?;
+        }
+        if !matches!(earlier, Earlier::Nothing) {
+            present(fs::remove_dir(&self.out)).map_err(|e| io("cannot remove", &self.out, &e))?;
+        }
+        self.inside(|| {
+            fs::write(MARKER, concat!("rune-web-build ", env!("CARGO_PKG_VERSION"), "\n"))
+                .map_err(|e| io("cannot write", Path::new(MARKER), &e))
+        })
     }
 
     pub(crate) fn dir(&self) -> &Path {
         &self.partial
     }
 
-    /// The lock, as the standard input of a program that writes into the folder. If this build is killed and that
-    /// program goes on, the folder stays locked until it ends.
+    /// An error if the folder is not the one this build has locked any more.
+    pub(crate) fn check(&self) -> Result<(), Failure> {
+        still(&self.partial, SIGN, &self.sign)
+    }
+
+    /// Does `work` with the folder as the current one, after [`Self::check`].
+    pub(crate) fn inside<T>(&self, work: impl FnOnce() -> Result<T, Failure>) -> Result<T, Failure> {
+        inside(&self.partial, SIGN, &self.sign, work).map_err(|mut failure| {
+            if failure.code != Code::NotOurs as u8 {
+                failure.message.push_str(&format!(" (in {})", self.partial.display()));
+            }
+            failure
+        })
+    }
+
+    /// The lock, as the standard input of a program that writes into the folder, after [`Self::check`]. If this
+    /// build is killed and that program goes on, the folder stays locked until it ends.
     pub(crate) fn lock_for_child(&self) -> Result<Stdio, Failure> {
+        self.check()?;
         self.sign.try_clone().map(Stdio::from).map_err(|e| io("cannot share the lock on", &self.partial, &e))
     }
 
     /// Makes the finished folder the bundle.
     pub(crate) fn publish(mut self) -> Result<(), Failure> {
-        fs::rename(&self.partial, &self.out).map_err(|e| io("cannot rename to", &self.out, &e))?;
-        self.published = true;
+        let renamed = self.check().and_then(|()| fs::rename(&self.partial, &self.out).map_err(|e| io("cannot rename to", &self.out, &e)));
+        if let Err(failure) = renamed {
+            return Err(self.abandon(failure));
+        }
+        self.over = true;
+        if !holds(&self.out, SIGN, &self.sign)? {
+            return Err(Failure::new(
+                Code::NotOurs,
+                format!(
+                    "{} is not the folder this build made: that was moved, removed or replaced at the last moment; look at what is there",
+                    self.out.display()
+                ),
+            ));
+        }
         // After the rename: before it, a kill in between would leave a folder that no build knows as its own.
-        let sign = self.out.join(SIGN);
-        present(fs::remove_file(&sign)).map_err(|e| io("the bundle is done, but cannot remove", &sign, &e))?;
-        Ok(())
+        inside(&self.out, SIGN, &self.sign, || {
+            present(fs::remove_file(SIGN)).map(drop).map_err(|e| io("the bundle is done, but cannot remove", &self.out.join(SIGN), &e))
+        })
+    }
+
+    /// Removes the folder after `failure`, and adds to its message if that is not possible.
+    pub(crate) fn abandon(mut self, mut failure: Failure) -> Failure {
+        if let Err(left) = self.remove()
+            && !failure.message.contains(&left.message)
+        {
+            failure.message.push_str(&format!(". Also: {left}"));
+        }
+        failure
+    }
+
+    fn remove(&mut self) -> Result<(), Failure> {
+        if std::mem::replace(&mut self.over, true) {
+            return Ok(());
+        }
+        empty(&self.partial, SIGN, &self.sign)?;
+        match present(fs::remove_dir(&self.partial)) {
+            // The next build has taken the empty folder already.
+            Err(e) if e.kind() != ErrorKind::DirectoryNotEmpty => Err(io("cannot remove", &self.partial, &e)),
+            _ => Ok(()),
+        }
     }
 }
 
+/// For a panic; every other way out goes through [`Staging::publish`] or [`Staging::abandon`].
 impl Drop for Staging {
     fn drop(&mut self) {
-        if !self.published {
-            let _ = discard(&self.partial, SIGN);
-        }
+        let _ = self.remove();
     }
 }
 

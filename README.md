@@ -65,11 +65,22 @@ rune-web-build build -p mek-app --out target/web --json
 | missing parent folders of `<out>` | makes them | |
 
 - No other path beside `<out>` is created, opened or removed. (Cargo writes to its own target folder.) A
-  `<out>.lock` from an earlier version of this tool is no longer used, and is left for you to delete.
-- Anything else at either path is kept as it is, whatever it is: exit 14, or 13 if the tool can't read it. Nothing has been
-  changed then, so **an earlier bundle in `<out>` is still there** and is not from this build; the message says so.
-- One build at a time writes to one `--out`. The lock is on the `.building` file inside `<out>.partial`, so it holds
-  however the path is written, also through a linked parent folder. A second build stops with exit 15 and changes nothing.
+  `<out>.lock` from an earlier version of this tool is no longer used, and is left for you to delete. So is a
+  `<out>.partial` that such a version left when it was killed: it has no `.building` file, so it is exit 14 until you move it.
+- Anything else at either path when the build starts is kept as it is, whatever it is: exit 14, or 13 if the tool can't read
+  it. Nothing has been changed then, so **an earlier bundle in `<out>` is still there** and is not from this build; when
+  `<out>.partial` is the problem, the message says so.
+- While one build has `<out>.partial`, a second one to the same `--out` stops with exit 15 and changes nothing. The lock is on
+  the `.building` file inside that folder, so it holds however the path is written, also through a linked parent folder. It
+  holds only as long as that file is there: if somebody removes or moves the folder, another build can start. The first
+  one then stops, as the next point says, and doesn't publish or remove the other's folder.
+- Before each write, rename and delete of its own, the build looks whether `<out>.partial` is still a real folder with the
+  very `.building` file it has locked. If not, it stops with exit 14 and leaves what is there now; the earlier bundle is
+  gone by then. If cargo failed anyway, its exit code is kept and the message says both.
+- The look and what follows it are two steps, so a swap in the short time between them is not always caught. Deleting never
+  follows a link put at the folder's path. But a folder swapped in right before the last rename is published (the build looks again and
+  then fails with exit 14), and `wasm-bindgen` or `wasm-opt` can write into a folder that is swapped in while it
+  runs (the build stops after it). Don't move or remove `<out>.partial` while a build runs.
 - A killed build doesn't block the next one, which clears what it left. If the `wasm-bindgen` or `wasm-opt` it had started is
   still running, the folder stays locked until that ends.
 - `--out` can't end in `.partial` (exit 2).
@@ -91,7 +102,7 @@ rune-web-build build -p mek-app --out target/web --json
 | 11 | `wasm-opt` is not the accepted release |
 | 12 | `wasm-opt` failed |
 | 13 | Reading or writing the bundle failed, or there was nothing to compress |
-| 14 | `--out` or `<out>.partial` is something this tool didn't write; nothing was changed |
+| 14 | `--out` or `<out>.partial` is something this tool didn't write: nothing was changed. Or one of them was moved, removed or replaced during the build: there is no bundle of this build, and what is there now was left |
 | 15 | Another build, or a program it started, is writing to the same `--out`; nothing was changed |
 | other | cargo's own exit code when `cargo build` fails (101 for a compile error), kept as it is |
 

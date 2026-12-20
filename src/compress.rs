@@ -59,11 +59,15 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     path.with_file_name(name)
 }
 
+/// Asked before each write: an error stops the work.
+type Check<'a> = &'a (dyn Fn() -> Result<(), Failure> + Sync);
+
 /// Writes the copy of `path` and returns its size and the time it took.
-fn compress_one(path: &Path, codec: Codec) -> Result<(u64, Duration), Failure> {
+fn compress_one(path: &Path, codec: Codec, check: Check) -> Result<(u64, Duration), Failure> {
     let raw = fs::read(path).map_err(|e| io("cannot read", path, &e))?;
     let start = Instant::now();
     let target = with_suffix(path, if codec == Codec::Gzip { ".gz" } else { ".br" });
+    check()?;
     let file = File::create(&target).map_err(|e| io("cannot write", &target, &e))?;
     let mut out = BufWriter::new(file);
     match codec {
@@ -84,7 +88,7 @@ fn compress_one(path: &Path, codec: Codec) -> Result<(u64, Duration), Failure> {
 
 /// Compresses every wasm, script, manifest and font under `dir`, the biggest jobs first so they overlap
 /// instead of waiting in a queue behind small ones. Errors if there is nothing to compress.
-pub(crate) fn compress_all(dir: &Path) -> Result<Vec<Sized>, Failure> {
+pub(crate) fn compress_all(dir: &Path, check: Check) -> Result<Vec<Sized>, Failure> {
     let mut paths = Vec::new();
     files(dir, &mut paths)?;
     if paths.is_empty() {
@@ -111,7 +115,7 @@ pub(crate) fn compress_all(dir: &Path) -> Result<Vec<Sized>, Failure> {
                     if failed.lock().is_ok_and(|f| f.is_some()) {
                         return;
                     }
-                    match compress_one(path, *codec) {
+                    match compress_one(path, *codec, check) {
                         Ok((size, time)) => {
                             if let Ok(mut done) = done.lock() {
                                 done.push((path.clone(), *codec, size, time));
