@@ -3,15 +3,18 @@
 
 use std::fs;
 use std::io::Read;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 use serde_json::Value;
 
 const BIN: &str = env!("CARGO_BIN_EXE_rune-web-build");
 const LOCK: &str =
     "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"wasm-bindgen\"\nversion = \"0.2.129\"\n";
+
+/// How the marker file of a bundle this tool wrote starts.
+const MARK: &str = "rune-web-build 0.1.0\n";
 
 /// A scratch folder under `CARGO_TARGET_TMPDIR` with `bin/` for fake programs and `proj/` to run in.
 struct Sandbox {
@@ -77,13 +80,18 @@ cp \"$1\" \"$dir/${name}_bg.wasm\"; printf 'export {};\\n' > \"$dir/$name.js\"",
     /// An earlier bundle of ours, as a build before this one would have left it.
     fn old_bundle(&self) {
         fs::create_dir_all(self.out_dir()).expect("make old bundle");
-        fs::write(self.out_dir().join(".rune-web-build"), "old\n").expect("mark old bundle");
+        fs::write(self.out_dir().join(".rune-web-build"), MARK).expect("mark old bundle");
         fs::write(self.out_dir().join("app_bg.wasm"), "old").expect("write old module");
     }
 
     /// A cargo that reports `artifacts` (made with [`artifact`]) and writes each file it names.
     fn cargo_reporting(&self, artifacts: &[String]) -> &Self {
         self.cargo(&artifacts.join("; "))
+    }
+
+    /// Where a build to [`Self::out_dir`] works.
+    fn partial(&self) -> PathBuf {
+        self.proj().join("web.partial")
     }
 
     fn nothing_left_behind(&self) {
@@ -183,7 +191,7 @@ fn a_failed_cargo_keeps_its_exit_code_and_removes_the_old_bundle() {
     let sb = Sandbox::new("cargo-fails");
     sb.cargo("echo 'error[E0425]: cannot find value' >&2; exit 101").good_bindgen();
     fs::create_dir_all(sb.out_dir()).expect("make old bundle");
-    fs::write(sb.out_dir().join(".rune-web-build"), "old\n").expect("mark old bundle");
+    fs::write(sb.out_dir().join(".rune-web-build"), MARK).expect("mark old bundle");
     fs::write(sb.out_dir().join("app_bg.wasm"), "old").expect("write old module");
     let out = sb.run(&["build", "-p", "app", "--out", "web"], true);
     assert_eq!(out.status.code(), Some(101), "{}", stderr(&out));
@@ -380,6 +388,41 @@ level=$1; while [ $# -gt 3 ]; do shift; done; echo \"$level\" > \"$OPT_LOG\"; cp
     assert_eq!(report["profile"], "release");
 }
 
+/// The real `wasm-opt` too, with the flags the tool gives it, on a module that uses what those flags allow. It
+/// fails, not skips, without binaryen `version_126` on `PATH`: CI installs it.
+#[test]
+fn the_real_wasm_opt_shrinks_a_real_module() {
+    let sb = Sandbox::new("real-opt");
+    let build = |args: &[&str], out_dir: &Path| {
+        let out = Command::new(BIN)
+            .args(["build", "-p", "hello@0.1.0", "--json", "--out"])
+            .arg(out_dir)
+            .args(args)
+            .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hello"))
+            .env("CARGO_TARGET_DIR", sb.root.join("target"))
+            .output()
+            .expect("run rune-web-build");
+        assert_eq!(out.status.code(), Some(0), "{args:?}: {}", stderr(&out));
+        let report: Value = serde_json::from_slice(&out.stdout).expect("stdout is JSON");
+        let module = fs::read(out_dir.join("hello_bg.wasm")).expect("module");
+        assert_eq!(&module[..4], b"\0asm");
+        assert_eq!(report["module_bytes_after_wasm_opt"], module.len());
+        let before = report["module_bytes_before_wasm_opt"].as_u64().expect("size before");
+        assert!((module.len() as u64) < before, "{args:?}: {} bytes, {before} before", module.len());
+        // An engine's own judgment: wasm-opt rewrote the module, so its word is not enough.
+        let valid = Command::new("node")
+            .args(["-e", "process.exit(WebAssembly.validate(require('fs').readFileSync(process.argv[1])) ? 0 : 1)"])
+            .arg(out_dir.join("hello_bg.wasm"))
+            .status()
+            .expect("run node");
+        assert!(valid.success(), "{args:?}: not a valid module");
+        // The custom section with the function names: the length of its name, then its name.
+        module.windows(5).any(|w| w == b"\x04name")
+    };
+    assert!(!build(&["--opt", "z"], &sb.root.join("plain")), "no names unless asked for");
+    assert!(build(&["--opt", "3", "--names"], &sb.root.join("named")), "--names keeps them through wasm-opt");
+}
+
 // Rule: the module is the artifact of the package and target that were asked for, never one of a dependency.
 
 fn bundle_modules(sb: &Sandbox) -> Vec<String> {
@@ -452,6 +495,39 @@ fn an_old_style_package_id_is_read_too() {
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
 }
 
+#[test]
+fn a_package_can_be_named_the_ways_cargo_allows() {
+    const IN_FOLDER: &str = "path+file:///w/folder#app@0.1.0";
+    let cases = [
+        ("app@0.1.0", APP, 0),
+        ("app@0.1", APP, 0),
+        ("app:0.1.0", APP, 0),
+        ("app@0.1.0", IN_FOLDER, 0),
+        ("app@0.1.0", "app 0.1.0 (path+file:///w/app)", 0),
+        ("path+file:///w/app#0.1.0", APP, 0),
+        ("file:///w/app", APP, 0),
+        (IN_FOLDER, IN_FOLDER, 0),
+        // Another version of the same name is another package.
+        ("app@0.1.0", "registry+https://host/index#app@0.1.1", 8),
+        ("app@0.1", "registry+https://host/index#app@0.10.0", 8),
+    ];
+    for (asked, reported, code) in cases {
+        let sb = Sandbox::new("package-spec");
+        sb.cargo_reporting(&[artifact(reported, "cdylib", "app", "app.wasm")]).good_bindgen();
+        let out = sb.run(&["build", "-p", asked, "--out", "web"], true);
+        assert_eq!(out.status.code(), Some(code), "-p {asked} for {reported}: {}", stderr(&out));
+    }
+}
+
+#[test]
+fn a_package_pattern_is_exit_2() {
+    let sb = Sandbox::new("package-pattern");
+    sb.good_cargo().good_bindgen();
+    let out = sb.run(&["build", "-p", "ap*", "--out", "web"], true);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(stderr(&out).contains("one package"), "{}", stderr(&out));
+}
+
 // Rule: `--name` is one plain file name, and the module is among the files that were compressed.
 
 #[test]
@@ -483,35 +559,446 @@ ln -s \"$1\" \"$dir/${name}_bg.wasm\"; printf 'export {};\\n' > \"$dir/$name.js\
     sb.nothing_left_behind();
 }
 
-// Rule: one build at a time writes to one `--out`.
+// Rule: one build at a time writes to one `--out`, and a killed one is not in the way of the next.
+
+/// A build that stops in the program it is told to, until it is let go. It says it got there through one named
+/// pipe and waits on another, so no test waits on time.
+struct Held {
+    build: std::process::Child,
+    release: PathBuf,
+}
+
+/// Goes in front of what the fake program `at` does: there a build started with [`Held::start`]`(_, at)` stops.
+fn hold(at: &str) -> String {
+    format!("if [ \"$HOLD\" = {at} ]; then echo up > \"$PWD/{at}.started\"; read go < \"$PWD/{at}.release\"; fi")
+}
+
+impl Held {
+    fn start(sb: &Sandbox, at: &str) -> Self {
+        let [started, release] = ["started", "release"].map(|pipe| sb.proj().join(format!("{at}.{pipe}")));
+        let made = Command::new("mkfifo").args([&started, &release]).status().expect("run mkfifo");
+        assert!(made.success(), "mkfifo for {at}");
+        let build = Command::new(BIN)
+            .args(["build", "-p", "app", "--out", "web"])
+            .current_dir(sb.proj())
+            .env("PATH", format!("{}:/usr/bin:/bin", sb.root.join("bin").display()))
+            .env("HOLD", at)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start the build");
+        fs::read_to_string(started).expect("wait until the build is there");
+        Self { build, release }
+    }
+
+    /// Kills the build itself. The program it was running goes on, as it does after a real `kill -9`.
+    fn kill(&mut self) {
+        self.build.kill().expect("kill the build");
+        self.build.wait().expect("wait for the killed build");
+    }
+
+    /// Lets the held program go on and waits until it and the build have ended: both hold the other end of stderr.
+    /// Returns the build's exit code and what was said.
+    fn finish(mut self) -> (Option<i32>, String) {
+        fs::write(&self.release, "go\n").expect("let it go on");
+        let mut said = String::new();
+        self.build.stderr.take().expect("stderr").read_to_string(&mut said).expect("read stderr");
+        (self.build.wait().expect("wait").code(), said)
+    }
+}
+
+fn held_cargo(sb: &Sandbox) {
+    sb.cargo(&format!("{}; {}", hold("cargo"), artifact(APP, "cdylib", "app", "app.wasm"))).good_bindgen();
+}
 
 #[test]
 fn a_second_build_to_the_same_out_is_exit_15_and_the_first_finishes() {
     let sb = Sandbox::new("two-builds");
-    // The first build's cargo says it is running through one named pipe and waits on another to go on.
-    sb.cargo(&format!("echo up > \"$PWD/started\"; read go < \"$PWD/release\"; {}", artifact(APP, "cdylib", "app", "app.wasm")))
-        .good_bindgen();
-    for pipe in ["started", "release"] {
-        let made = Command::new("mkfifo").arg(sb.proj().join(pipe)).status().expect("run mkfifo");
-        assert!(made.success(), "mkfifo {pipe}");
+    held_cargo(&sb);
+    symlink("proj", sb.root.join("link")).expect("link the parent folder");
+    let first = Held::start(&sb, "cargo");
+    let absolute = sb.out_dir().display().to_string();
+    for same in ["web", "./web/", "web/.", "../proj/web", "../link/web", &absolute] {
+        let second = sb.run(&["build", "-p", "app", "--out", same], true);
+        assert_eq!(second.status.code(), Some(15), "{same}: {}", stderr(&second));
+        assert!(stderr(&second).contains("another build"), "{same}: {}", stderr(&second));
     }
-    let path = format!("{}:/usr/bin:/bin", sb.root.join("bin").display());
-    let mut first = Command::new(BIN)
-        .args(["build", "-p", "app", "--out", "web"])
-        .current_dir(sb.proj())
-        .env("PATH", &path)
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .expect("start the first build");
-    fs::read_to_string(sb.proj().join("started")).expect("wait for the first build's cargo");
-    assert!(sb.proj().join("web.partial").exists(), "the first build holds the folder");
-    let second = sb.run(&["build", "-p", "app", "--out", "web"], true);
-    assert_eq!(second.status.code(), Some(15), "{}", stderr(&second));
-    assert!(stderr(&second).contains("another build"), "{}", stderr(&second));
-    fs::write(sb.proj().join("release"), "go\n").expect("let the first build go on");
-    assert!(first.wait().expect("wait").success(), "the first build must finish");
+    let other = sb.run(&["build", "-p", "app", "--out", "other"], true);
+    assert_eq!(other.status.code(), Some(0), "another folder beside it is free: {}", stderr(&other));
+    assert_eq!(first.finish().0, Some(0), "the first build must finish");
     assert_eq!(bundle_modules(&sb), ["app_bg.wasm"]);
     assert!(sb.out_dir().join("app_bg.wasm.br").is_file());
+}
+
+#[test]
+fn a_build_killed_in_cargo_does_not_block_the_next_one() {
+    let sb = Sandbox::new("killed-in-cargo");
+    held_cargo(&sb);
+    let mut first = Held::start(&sb, "cargo");
+    first.kill();
+    let next = sb.run(&["build", "-p", "app", "--out", "web"], true);
+    assert_eq!(next.status.code(), Some(0), "{}", stderr(&next));
+    assert_eq!(bundle_modules(&sb), ["app_bg.wasm"]);
+    first.finish();
+    assert_eq!(beside(&sb), ["web"]);
+}
+
+#[test]
+fn a_wasm_bindgen_that_outlives_its_killed_build_keeps_the_folder_until_it_ends() {
+    let sb = Sandbox::new("killed-in-bindgen");
+    sb.good_cargo().good_bindgen();
+    let path = sb.root.join("bin/wasm-bindgen");
+    let script = fs::read_to_string(&path).expect("read the fake");
+    fs::write(&path, script.replace("while [", &format!("{}\nwhile [", hold("wasm-bindgen")))).expect("write the fake");
+    let mut first = Held::start(&sb, "wasm-bindgen");
+    first.kill();
+    let during = sb.run(&["build", "-p", "app", "--out", "web"], true);
+    assert_eq!(during.status.code(), Some(15), "it still writes there: {}", stderr(&during));
+    first.finish();
+    let after = sb.run(&["build", "-p", "app", "--out", "web"], true);
+    assert_eq!(after.status.code(), Some(0), "{}", stderr(&after));
+    assert_eq!(beside(&sb), ["web"]);
+}
+
+#[test]
+fn what_a_killed_build_can_leave_is_cleared_by_the_next_one() {
+    type Leave = fn(&Path);
+    let left: [(&str, Leave); 4] = [
+        ("a folder with nothing in it", |_| {}),
+        ("a sign with nothing in it", |p| fs::write(p.join(SIGN), "").expect("write")),
+        ("half a bundle", |p| {
+            fs::write(p.join(SIGN), "rune-web-build 0.1.0 is building here\n").expect("write");
+            fs::write(p.join(".rune-web-build"), MARK).expect("write");
+            fs::create_dir(p.join("snippets")).expect("make a folder");
+            fs::write(p.join("snippets/a.js"), "half").expect("write");
+        }),
+        ("another version's folder", |p| {
+            fs::write(p.join(SIGN), "rune-web-build 0.0.9 is building here\n").expect("write");
+        }),
+    ];
+    for (what, leave) in left {
+        let sb = Sandbox::new("killed-leftovers");
+        sb.good_cargo().good_bindgen();
+        sb.old_bundle();
+        fs::create_dir(sb.partial()).expect("make the working folder");
+        leave(&sb.partial());
+        let out = sb.run(&["build", "-p", "app", "--out", "web"], true);
+        assert_eq!(out.status.code(), Some(0), "{what}: {}", stderr(&out));
+        assert!(!sb.out_dir().join("snippets").exists(), "{what}: nothing of it is in the bundle");
+        assert_eq!(beside(&sb), ["web"], "{what}");
+    }
+}
+
+// Rule: a build touches `<out>.partial` only while that is the very folder it has locked.
+
+/// A folder of somebody else, for a fake program to put where the build works.
+fn their_docs(sb: &Sandbox) -> PathBuf {
+    let docs = sb.root.join("docs");
+    fs::create_dir_all(docs.join("sub")).expect("make docs");
+    for file in ["mine", "app.js", "sub/mine2"] {
+        fs::write(docs.join(file), "theirs").expect("write");
+    }
+    docs
+}
+
+/// Puts `swap` (shell, run in `proj/`) into the fake program `at`, then lets that program do `after`.
+fn swapping(sb: &Sandbox, at: &str, swap: &str, after: &str) {
+    let app = artifact(APP, "cdylib", "app", "app.wasm");
+    sb.cargo(&if at == "cargo" { format!("{swap}; {app}; {after}") } else { app }).good_bindgen();
+    sb.fake(
+        "wasm-opt",
+        &format!(
+            "if [ \"$1\" = --version ]; then echo 'wasm-opt version 126 (version_126)'; exit 0; fi
+while [ $# -gt 3 ]; do shift; done; cp \"$1\" \"$3\"; {}",
+            if at == "wasm-opt" { format!("{swap}; {after}") } else { String::new() }
+        ),
+    );
+    if at == "wasm-bindgen" {
+        let path = sb.root.join("bin/wasm-bindgen");
+        let script = fs::read_to_string(&path).expect("read the fake");
+        fs::write(&path, format!("{script}{swap}; {after}\n")).expect("write the fake");
+    }
+}
+
+#[test]
+fn what_is_put_in_the_place_of_the_working_folder_is_never_touched() {
+    // What the swap leaves at `web.partial`, and where what must stay as it is can be found after it.
+    let swaps = [
+        ("a link", "mv web.partial gone; ln -s ../docs web.partial", "docs"),
+        ("a folder", "mv web.partial gone; mv ../docs web.partial", "proj/web.partial"),
+        (
+            "a folder with a sign that says it is ours",
+            "cp web.partial/.rune* ../docs; mv web.partial gone; mv ../docs web.partial",
+            "proj/web.partial",
+        ),
+        ("a link to the folder itself", "mv web.partial gone; ln -s gone web.partial", "proj/gone"),
+    ];
+    for at in ["cargo", "wasm-bindgen", "wasm-opt"] {
+        for (what, swap, kept) in swaps {
+            for (after, code) in [("exit 0", 14), ("exit 1", if at == "cargo" { 1 } else { 14 })] {
+                let case = format!("{what}, in {at}, then {after}");
+                let sb = Sandbox::new("swapped");
+                their_docs(&sb);
+                // What is there right after the swap, in the same words as below.
+                let seen = "ls -laRi web.partial/ | grep -v '\\.\\.$' > seen";
+                swapping(&sb, at, &format!("{swap}; {seen}"), after);
+                let out = sb.run(&["build", "-p", "app", "--out", "web", "--opt", "z"], true);
+                assert_eq!(out.status.code(), Some(code), "{case}: {}", stderr(&out));
+                assert!(stderr(&out).contains("web.partial was moved, removed or replaced"), "{case}: {}", stderr(&out));
+                let now = Command::new("/bin/sh")
+                    .args(["-c", "ls -laRi web.partial/ | grep -v '\\.\\.$'"])
+                    .current_dir(sb.proj())
+                    .output()
+                    .expect("list the folder");
+                assert_eq!(String::from_utf8_lossy(&now.stdout), fs::read_to_string(sb.proj().join("seen")).expect("seen"), "{case}");
+                if what != "a link to the folder itself" {
+                    for file in ["mine", "app.js", "sub/mine2"] {
+                        assert_eq!(fs::read_to_string(sb.root.join(kept).join(file)).expect("theirs"), "theirs", "{case}: {file}");
+                    }
+                }
+                assert!(!sb.out_dir().exists(), "{case}: no bundle");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_build_whose_folder_was_removed_leaves_the_folder_of_the_next_build_alone() {
+    for (removed, remove) in [("the folder", "rm -rf web.partial"), ("all that is in it", "rm web.partial/.rune*")] {
+        for (then, code) in [("", 14), ("if [ \"$HOLD\" = cargo ]; then exit 1; fi", 1)] {
+            let case = format!("{removed} removed, then cargo exits: {then:?}");
+            let sb = Sandbox::new("removed-during-build");
+            sb.cargo(&format!("{}; {}; {then}", hold("cargo"), artifact(APP, "cdylib", "app", "app.wasm"))).good_bindgen();
+            let path = sb.root.join("bin/wasm-bindgen");
+            let script = fs::read_to_string(&path).expect("read the fake");
+            fs::write(&path, format!("{script}\nprintf half > \"$dir/half.js\"; {}\n", hold("wasm-bindgen"))).expect("write the fake");
+
+            let first = Held::start(&sb, "cargo");
+            let gone = Command::new("/bin/sh").args(["-c", remove]).current_dir(sb.proj()).status().expect("remove");
+            assert!(gone.success(), "{case}");
+            let second = Held::start(&sb, "wasm-bindgen");
+            let half = describe(&sb.partial());
+
+            let (ended, said) = first.finish();
+            assert_eq!(ended, Some(code), "{case}: {said}");
+            assert!(said.contains("web.partial was moved, removed or replaced"), "{case}: {said}");
+            assert_eq!(describe(&sb.partial()), half, "{case}: the second build's folder is as it was");
+            assert!(!sb.out_dir().exists(), "{case}: half a bundle must not be published");
+
+            let (ended, said) = second.finish();
+            assert_eq!(ended, Some(0), "{case}: {said}");
+            assert_eq!(bundle_modules(&sb), ["app_bg.wasm"], "{case}");
+            assert!(sb.out_dir().join("half.js.br").is_file(), "{case}: it is the second build's bundle, whole");
+            assert_eq!(beside(&sb), ["web"], "{case}");
+        }
+    }
+}
+
+// Rule: beside `--out` the tool uses one path, the folder `<out>.partial`, and only when that is its own.
+
+/// The file that says a build works in a folder; it holds the lock.
+const SIGN: &str = ".rune-web-build.building";
+
+/// What is in `proj/` with a name that starts with `web`.
+fn beside(sb: &Sandbox) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(sb.proj())
+        .expect("read proj")
+        .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("web"))
+        .collect();
+    names.sort();
+    names
+}
+
+/// Everything about a path that a build could change: what it is, its permissions, inode and content.
+fn describe(path: &Path) -> String {
+    let meta = fs::symlink_metadata(path).unwrap_or_else(|e| panic!("{} is gone: {e}", path.display()));
+    let mode = meta.permissions().mode() & 0o777;
+    let head = format!("{} {mode:o} {}", path.display(), meta.ino());
+    if meta.is_symlink() {
+        return format!("{head} -> {}", fs::read_link(path).expect("read link").display());
+    }
+    if meta.is_dir() {
+        let mut inside: Vec<PathBuf> = fs::read_dir(path).expect("read folder").map(|e| e.expect("entry").path()).collect();
+        inside.sort();
+        return format!("{head} [{}]", inside.iter().map(|p| describe(p)).collect::<Vec<_>>().join(", "));
+    }
+    let chmod = |to: u32| fs::set_permissions(path, fs::Permissions::from_mode(to)).expect("chmod");
+    chmod(0o600);
+    let content = fs::read(path).expect("read file");
+    chmod(mode);
+    format!("{head} {:?}", String::from_utf8_lossy(&content))
+}
+
+/// For each kind of thing somebody could have at `proj/<name>`: makes a sandbox with `setup`, puts the thing
+/// there, runs `check` and expects the thing, and what a link points to, to be as it was.
+fn each_foreign_thing(sandbox: &str, name: &str, setup: &dyn Fn(&Sandbox), check: &dyn Fn(&str, &Sandbox)) {
+    let kinds = ["file", "empty file", "unreadable file", "held file", "link to a file", "link to a folder", "dangling link", "folder"];
+    for kind in kinds {
+        let sb = Sandbox::new(sandbox);
+        sb.good_cargo().good_bindgen();
+        setup(&sb);
+        let at = sb.proj().join(name);
+        let elsewhere = sb.root.join("elsewhere");
+        let mut held = None;
+        match kind {
+            "empty file" => fs::write(&at, "").expect("write"),
+            "link to a file" => {
+                fs::write(&elsewhere, "theirs").expect("write");
+                symlink(&elsewhere, &at).expect("link");
+            }
+            "link to a folder" => {
+                fs::create_dir(&elsewhere).expect("make a folder");
+                fs::write(elsewhere.join("notes.txt"), "theirs").expect("write");
+                symlink(&elsewhere, &at).expect("link");
+            }
+            "dangling link" => symlink(&elsewhere, &at).expect("link"),
+            "folder" => {
+                fs::create_dir(&at).expect("make a folder");
+                fs::write(at.join("notes.txt"), "theirs").expect("write");
+            }
+            _ => fs::write(&at, "theirs").expect("write"),
+        }
+        if kind == "unreadable file" {
+            fs::set_permissions(&at, fs::Permissions::from_mode(0o000)).expect("chmod");
+        }
+        if kind == "held file" {
+            let file = fs::File::open(&at).expect("open");
+            file.lock().expect("lock");
+            held = Some(file);
+        }
+        let target = || if elsewhere.exists() { describe(&elsewhere) } else { "nothing".to_string() };
+        let before = (describe(&at), target());
+        check(kind, &sb);
+        assert_eq!((describe(&at), target()), before, "{kind}: it must be as it was");
+        drop(held);
+    }
+}
+
+#[test]
+fn a_lock_file_of_somebody_else_beside_the_bundle_is_never_touched() {
+    each_foreign_thing("foreign-lock", "web.lock", &|_| {}, &|kind, sb| {
+        let out = sb.run(&["build", "-p", "app", "--out", "web"], true);
+        assert_eq!(out.status.code(), Some(0), "{kind}: {}", stderr(&out));
+        assert_eq!(beside(sb), ["web", "web.lock"], "{kind}");
+        assert!(!sb.out_dir().join(SIGN).exists(), "{kind}: a finished bundle has no sign of a build");
+    });
+}
+
+#[test]
+fn something_else_where_the_tool_works_is_exit_14_and_says_the_earlier_bundle_is_still_there() {
+    each_foreign_thing("foreign-partial", "web.partial", &Sandbox::old_bundle, &|kind, sb| {
+        let old = describe(&sb.out_dir());
+        let out = sb.run(&["build", "-p", "app", "--out", "web"], true);
+        assert_eq!(out.status.code(), Some(14), "{kind}: {}", stderr(&out));
+        assert!(stderr(&out).contains("web.partial") && stderr(&out).contains("earlier bundle"), "{kind}: {}", stderr(&out));
+        assert_eq!(describe(&sb.out_dir()), old, "{kind}: the earlier bundle is as it was");
+    });
+}
+
+#[test]
+fn something_else_at_the_output_itself_is_exit_14_and_kept() {
+    each_foreign_thing("foreign-out-kinds", "web", &|_| {}, &|kind, sb| {
+        let out = sb.run(&["build", "-p", "app", "--out", "web"], true);
+        assert_eq!(out.status.code(), Some(14), "{kind}: {}", stderr(&out));
+        assert_eq!(beside(sb), ["web"], "{kind}");
+    });
+}
+
+#[test]
+fn a_foreign_output_folder_leaves_the_working_folder_as_it_was_too() {
+    for left in ["nothing", SIGN] {
+        let sb = Sandbox::new("foreign-out-and-partial");
+        sb.good_cargo().good_bindgen();
+        for folder in [sb.out_dir(), sb.partial()] {
+            fs::create_dir(folder).expect("make a folder");
+        }
+        fs::write(sb.out_dir().join("notes.txt"), "theirs").expect("write");
+        if left == SIGN {
+            fs::write(sb.partial().join(SIGN), "rune-web-build 0.1.0 is building here\n").expect("write");
+        }
+        let before = (describe(&sb.out_dir()), describe(&sb.partial()));
+        let out = sb.run(&["build", "-p", "app", "--out", "web"], true);
+        assert_eq!(out.status.code(), Some(14), "{left}: {}", stderr(&out));
+        assert_eq!((describe(&sb.out_dir()), describe(&sb.partial())), before, "{left}");
+    }
+}
+
+#[test]
+fn a_link_is_refused_and_a_bundle_replaced_however_the_path_ends() {
+    for end in ["", "/", "/."] {
+        let path = format!("web{end}");
+        let sb = Sandbox::new("path-ends");
+        sb.good_cargo().good_bindgen();
+        sb.old_bundle();
+        let out = sb.run(&["build", "-p", "app", "--out", &path], true);
+        assert_eq!(out.status.code(), Some(0), "{path}: {}", stderr(&out));
+        assert_eq!(beside(&sb), ["web"], "{path}");
+
+        fs::rename(sb.out_dir(), sb.root.join("real")).expect("move the bundle");
+        symlink("../real", sb.out_dir()).expect("link to it");
+        let before = (describe(&sb.out_dir()), describe(&sb.root.join("real")));
+        let out = sb.run(&["build", "-p", "app", "--out", &path], true);
+        assert_eq!(out.status.code(), Some(14), "{path} is a link: {}", stderr(&out));
+        assert_eq!((describe(&sb.out_dir()), describe(&sb.root.join("real"))), before, "{path}");
+    }
+}
+
+#[test]
+fn a_folder_the_tool_may_not_read_is_exit_13_and_kept() {
+    for (folder, message) in [("web.partial", "still the earlier bundle"), ("web", "cannot read")] {
+        let sb = Sandbox::new("unreadable-folder");
+        sb.good_cargo().good_bindgen();
+        sb.old_bundle();
+        let at = sb.proj().join(folder);
+        fs::create_dir_all(&at).expect("make the folder");
+        fs::write(at.join("notes.txt"), "theirs").expect("write");
+        let before = (describe(&at), describe(&sb.out_dir()));
+        let mode = fs::metadata(&at).expect("stat").permissions();
+        fs::set_permissions(&at, fs::Permissions::from_mode(0o000)).expect("chmod");
+        let out = sb.run(&["build", "-p", "app", "--out", "web"], true);
+        fs::set_permissions(&at, mode).expect("chmod back");
+        assert_eq!(out.status.code(), Some(13), "{folder}: {}", stderr(&out));
+        assert!(stderr(&out).contains(message), "{folder}: {}", stderr(&out));
+        assert_eq!((describe(&at), describe(&sb.out_dir())), before, "{folder}");
+    }
+}
+
+#[test]
+fn a_folder_that_only_looks_like_ours_is_exit_14_and_kept() {
+    // The folder, the file in it that would make it ours, and what that file says.
+    let cases = [
+        ("web", ".rune-web-build", "my notes"),
+        ("web", ".rune-web-build", ""),
+        ("web.partial", SIGN, "my notes"),
+        ("web.partial", SIGN, ""),
+        // A finished bundle somebody moved there: this tool wrote it, and it is theirs to keep.
+        ("web.partial", ".rune-web-build", MARK),
+    ];
+    for (folder, file, says) in cases {
+        let sb = Sandbox::new("looks-like-ours");
+        sb.good_cargo().good_bindgen();
+        let at = sb.proj().join(folder);
+        fs::create_dir(&at).expect("make the folder");
+        fs::write(at.join(file), says).expect("write");
+        fs::write(at.join("notes.txt"), "theirs").expect("write");
+        let before = describe(&at);
+        let out = sb.run(&["build", "-p", "app", "--out", "web"], true);
+        assert_eq!(out.status.code(), Some(14), "{folder}/{file} {says:?}: {}", stderr(&out));
+        assert_eq!(describe(&at), before, "{folder}/{file} {says:?}");
+        assert_eq!(beside(&sb), [folder], "{folder}/{file} {says:?}");
+    }
+}
+
+#[test]
+fn an_out_with_the_name_of_a_working_folder_is_exit_2() {
+    for name in ["web.partial", "web.PARTIAL", "web.partial/"] {
+        let sb = Sandbox::new("out-partial");
+        sb.good_cargo().good_bindgen();
+        let out = sb.run(&["build", "-p", "app", "--out", name], true);
+        assert_eq!(out.status.code(), Some(2), "{name}: {}", stderr(&out));
+        assert!(beside(&sb).is_empty(), "{name}");
+    }
 }
 
 #[test]

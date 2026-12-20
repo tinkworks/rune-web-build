@@ -41,10 +41,12 @@ gh workflow run ci.yml -f job=rust -f ref=<full sha> -f test='test(=name)'
 - `src/main.rs`: the command line and the order of the steps. It must never exit with 0 without having done something.
 - `src/build.rs`: cargo, `wasm-bindgen` and `wasm-opt` as child processes. `src/tools.rs`: the versions it accepts.
   `src/lockfile.rs`: the `wasm-bindgen` version in `Cargo.lock`. `src/failure.rs`: the exit codes (the README's table).
-- `src/bundle.rs`: the output folder, written to `<out>.partial` and renamed, under a lock on `<out>.lock`; the earlier bundle is cleared first. `src/compress.rs`: gzip and Brotli, in parallel.
+- `src/bundle.rs`: the output folder, written to `<out>.partial` and renamed, under a lock on a file in that folder; its header is the rule for
+  which paths the tool may touch, and what it can't rule out when somebody swaps a folder during a build. `src/compress.rs`: gzip and Brotli, in parallel.
   `src/report.rs`: the text and JSON report.
 - `tests/fixtures/hello`: the crate `tests/cli.rs` really builds for wasm; CI installs `wasm-bindgen` (its version is in the
-  fixture's lockfile and `ci.yml`) for it.
+  fixture's lockfile and `ci.yml`) and `wasm-opt` (release and SHA-256 in `ci.yml`) for it; `node`, which the runner has, judges whether the optimized
+  module is valid. Without them two tests fail.
 - `tests/cli.rs`: runs the built binary.
 - `mek/pull-request.js`: what [mek](https://github.com/tinkworks/mek) checks on a pull request, beside `ci.yml`.
 

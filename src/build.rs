@@ -7,6 +7,7 @@ use std::process::{Command, Stdio};
 
 use serde_json::Value;
 
+use crate::bundle::Staging;
 use crate::failure::{Code, Failure};
 
 pub(crate) const TARGET: &str = "wasm32-unknown-unknown";
@@ -34,21 +35,39 @@ pub(crate) fn lockfile() -> Result<PathBuf, Failure> {
     Ok(manifest.with_file_name("Cargo.lock"))
 }
 
-/// The package name in a cargo `package_id`: `path+file:///w/app#0.1.0` (the folder's name, when the package is
-/// named like its folder), `registry+https://host/index#serde@1.0.0`, or the old `app 0.1.0 (path+file:///w/app)`.
-fn package_name(id: &str) -> Option<&str> {
-    let Some((source, version)) = id.rsplit_once('#') else { return id.split_once(' ').map(|(name, _)| name) };
-    match version.split_once('@') {
-        Some((name, _)) => Some(name),
-        None => source.split('?').next()?.trim_end_matches('/').rsplit('/').next(),
+/// The name, and the version if there is one, in a package as cargo writes it or takes it with `-p`: `app`,
+/// `app@0.1.0`, `app:0.1.0`, `path+file:///w/app#0.1.0` (the folder's name, when the package is named like its
+/// folder), `registry+https://host/index#serde@1.0.0`, or the old `app 0.1.0 (path+file:///w/app)`.
+fn name_and_version(package: &str) -> (&str, Option<&str>) {
+    if let Some((old, _)) = package.split_once(" (") {
+        return old.split_once(' ').map_or((old, None), |(name, version)| (name, Some(version)));
     }
+    let (source, rest) = match package.rsplit_once('#') {
+        Some((source, rest)) => (source, rest),
+        None if package.contains("://") => (package, ""),
+        None => ("", package),
+    };
+    if rest.is_empty() || rest.starts_with(|c: char| c.is_ascii_digit()) {
+        let path = source.split('?').next().unwrap_or_default().trim_end_matches('/');
+        return (path.rsplit('/').next().unwrap_or_default(), Some(rest).filter(|v| !v.is_empty()));
+    }
+    rest.split_once(['@', ':']).map_or((rest, None), |(name, version)| (name, Some(version)))
+}
+
+/// Whether cargo's `package_id` is the package `asked` for with `-p`. Cargo takes the first part of a version too.
+fn is_package(id: &str, asked: &str) -> bool {
+    let ((name, version), (want, want_version)) = (name_and_version(id), name_and_version(asked));
+    name == want
+        && want_version.is_none_or(|want| {
+            version.and_then(|v| v.strip_prefix(want)).is_some_and(|rest| rest.is_empty() || rest.starts_with(['.', '-', '+']))
+        })
 }
 
 /// The wasm files in a cargo `compiler-artifact` message, only if it is the artifact asked for: the library
 /// (`cdylib`) of `package`, or its binary `bin`. What a dependency built, or the package's other targets, is not it.
 fn wasm_artifacts(line: &str, package: &str, bin: Option<&str>) -> Vec<PathBuf> {
     let Ok(message) = serde_json::from_str::<Value>(line) else { return Vec::new() };
-    if message["reason"] != "compiler-artifact" || message["package_id"].as_str().and_then(package_name) != Some(package) {
+    if message["reason"] != "compiler-artifact" || !message["package_id"].as_str().is_some_and(|id| is_package(id, package)) {
         return Vec::new();
     }
     let kinds: Vec<&str> = message["target"]["kind"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
@@ -129,8 +148,10 @@ pub(crate) fn cargo(c: &Compile) -> Result<PathBuf, Failure> {
     }
 }
 
-/// Runs `wasm-bindgen` on `wasm` into `out_dir` and returns the module it wrote, `<name>_bg.wasm`.
-pub(crate) fn bindgen(wasm: &Path, out_dir: &Path, name: &str, keep_names: bool) -> Result<PathBuf, Failure> {
+/// Runs `wasm-bindgen` on `wasm` into the working folder and returns the module it wrote, `<name>_bg.wasm`. Its
+/// standard input, which it doesn't read, is the lock ([`Staging::lock_for_child`]).
+pub(crate) fn bindgen(wasm: &Path, staging: &Staging, name: &str, keep_names: bool) -> Result<PathBuf, Failure> {
+    let out_dir = staging.dir();
     let mut cmd = Command::new("wasm-bindgen");
     cmd.args(["--target", "web", "--out-dir"]).arg(out_dir).args(["--out-name", name]);
     if !keep_names {
@@ -138,10 +159,11 @@ pub(crate) fn bindgen(wasm: &Path, out_dir: &Path, name: &str, keep_names: bool)
     }
     let status = cmd
         .arg(wasm)
-        .stdin(Stdio::null())
+        .stdin(staging.lock_for_child()?)
         .stdout(Stdio::from(std::io::stderr()))
         .status()
         .map_err(|e| Failure::new(Code::BindgenFailed, format!("cannot run wasm-bindgen: {e}")))?;
+    staging.check()?;
     if !status.success() {
         return Err(Failure::new(Code::BindgenFailed, format!("wasm-bindgen failed ({status})")));
     }
@@ -156,8 +178,8 @@ pub(crate) fn bindgen(wasm: &Path, out_dir: &Path, name: &str, keep_names: bool)
 const WASM_OPT_FEATURES: [&str; 4] =
     ["--enable-bulk-memory", "--enable-nontrapping-float-to-int", "--enable-sign-ext", "--enable-reference-types"];
 
-/// Runs `wasm-opt -O<level>` on `module`, in place.
-pub(crate) fn wasm_opt(module: &Path, level: &str, keep_names: bool) -> Result<(), Failure> {
+/// Runs `wasm-opt -O<level>` on `module`, a file in the working folder, in place.
+pub(crate) fn wasm_opt(module: &Path, staging: &Staging, level: &str, keep_names: bool) -> Result<(), Failure> {
     let mut staged = module.as_os_str().to_os_string();
     staged.push(".opt");
     let staged = PathBuf::from(staged);
@@ -171,21 +193,25 @@ pub(crate) fn wasm_opt(module: &Path, level: &str, keep_names: bool) -> Result<(
         .arg(module)
         .arg("-o")
         .arg(&staged)
-        .stdin(Stdio::null())
+        .stdin(staging.lock_for_child()?)
         .stdout(Stdio::from(std::io::stderr()))
         .status()
         .map_err(|e| Failure::new(Code::OptFailed, format!("cannot run wasm-opt: {e}")))?;
+    staging.check()?;
     if !status.success() || !staged.is_file() {
         return Err(Failure::new(Code::OptFailed, format!("wasm-opt -O{level} failed ({status})")));
     }
-    fs::rename(&staged, module).map_err(|e| Failure::new(Code::Io, format!("cannot replace {}: {e}", module.display())))
+    let name = |path: &Path| PathBuf::from(path.file_name().unwrap_or_default());
+    staging.inside(|| {
+        fs::rename(name(&staged), name(module)).map_err(|e| Failure::new(Code::Io, format!("cannot replace {}: {e}", module.display())))
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
 
-    use super::{package_name, wasm_artifacts};
+    use super::{is_package, name_and_version, wasm_artifacts};
 
     const NONE: [PathBuf; 0] = [];
 
@@ -196,14 +222,34 @@ mod tests {
     }
 
     #[test]
-    fn reads_the_name_of_every_form_of_package_id() {
-        assert_eq!(package_name("path+file:///w/app#0.1.0"), Some("app"));
-        assert_eq!(package_name("path+file:///w/dir#app@0.1.0"), Some("app"));
-        assert_eq!(package_name("registry+https://github.com/rust-lang/crates.io-index#serde@1.0.0"), Some("serde"));
-        assert_eq!(package_name("git+https://host/org/repo?rev=abc#app@0.2.0"), Some("app"));
-        assert_eq!(package_name("git+https://host/org/app?rev=abc#0.2.0"), Some("app"));
-        assert_eq!(package_name("app 0.1.0 (path+file:///w/app)"), Some("app"));
-        assert_eq!(package_name("nonsense"), None);
+    fn reads_the_name_and_version_of_every_way_to_write_a_package() {
+        for (package, name, version) in [
+            ("app", "app", None),
+            ("app@0.1", "app", Some("0.1")),
+            ("app:0.1.0", "app", Some("0.1.0")),
+            ("path+file:///w/app#0.1.0", "app", Some("0.1.0")),
+            ("file:///w/app/", "app", None),
+            ("path+file:///w/dir#app@0.1.0", "app", Some("0.1.0")),
+            ("file:///w/dir#app", "app", None),
+            ("registry+https://github.com/rust-lang/crates.io-index#serde@1.0.0", "serde", Some("1.0.0")),
+            ("git+https://host/org/repo?rev=abc#app@0.2.0", "app", Some("0.2.0")),
+            ("git+https://host/org/app?rev=a/b#0.2.0", "app", Some("0.2.0")),
+            ("app 0.1.0 (path+file:///w/app)", "app", Some("0.1.0")),
+            ("", "", None),
+        ] {
+            assert_eq!(name_and_version(package), (name, version), "{package}");
+        }
+    }
+
+    #[test]
+    fn a_version_is_matched_by_whole_parts() {
+        let id = "path+file:///w/app#1.10.0-rc.1+b";
+        for asked in ["app", "app@1", "app@1.10", "app@1.10.0", "app@1.10.0-rc.1", "app@1.10.0-rc.1+b"] {
+            assert!(is_package(id, asked), "{asked}");
+        }
+        for asked in ["app@1.1", "app@1.10.0-rc.10", "app@10", "app-extra", "ap"] {
+            assert!(!is_package(id, asked), "{asked}");
+        }
     }
 
     #[test]
