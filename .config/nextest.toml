@@ -7,3 +7,8 @@ fail-fast = false
 # No retries: a retry hides a real bug.
 retries = 0
 failure-output = "immediate-final"
+
+# The one test that compiles a crate for wasm32 with cargo: its first build fetches and compiles wasm-bindgen.
+[[profile.default.overrides]]
+filter = 'test(=builds_a_real_crate_for_the_browser)'
+slow-timeout = { period = "60s", terminate-after = 3 }

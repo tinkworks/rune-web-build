@@ -1,0 +1,57 @@
+//! What a failed run says and the exit code it leaves. The codes are in the README's table.
+
+use std::fmt;
+
+/// An exit code of this tool's own. Cargo's own code, when it fails, is passed through as it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Code {
+    /// No command was given: nothing was done.
+    NoAnswer = 2,
+    /// No `Cargo.toml`, or a lockfile that can't be read.
+    NoInput = 3,
+    /// The lockfile has no `wasm-bindgen`, or more than one version of it.
+    NoBindgenInLock = 4,
+    /// `wasm-bindgen` is not on `PATH`.
+    BindgenMissing = 5,
+    /// `wasm-bindgen` is not the lockfile's version.
+    BindgenVersion = 6,
+    /// Cargo could not be run, or was killed before it had an exit code.
+    CargoNotRun = 7,
+    /// Cargo succeeded and reported no wasm file.
+    NoWasm = 8,
+    /// `wasm-bindgen` failed, or wrote no module.
+    BindgenFailed = 9,
+    /// `wasm-opt` was asked for and is not on `PATH`.
+    OptMissing = 10,
+    /// `wasm-opt` is not the pinned version.
+    OptVersion = 11,
+    /// `wasm-opt` failed.
+    OptFailed = 12,
+    /// Reading or writing the bundle failed, compression included.
+    Io = 13,
+    /// The output folder holds something this tool didn't write.
+    NotOurs = 14,
+}
+
+#[derive(Debug)]
+pub(crate) struct Failure {
+    pub(crate) code: u8,
+    pub(crate) message: String,
+}
+
+impl Failure {
+    pub(crate) fn new(code: Code, message: impl Into<String>) -> Self {
+        Self { code: code as u8, message: message.into() }
+    }
+
+    /// A child's own exit code, kept.
+    pub(crate) fn passed_through(code: u8, message: impl Into<String>) -> Self {
+        Self { code, message: message.into() }
+    }
+}
+
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
