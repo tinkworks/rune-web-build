@@ -26,6 +26,9 @@
 //! - `wasm-bindgen` and `wasm-opt` get the path. It is looked at just before and just after each of them, so one of
 //!   them can write into a folder that was put there while it ran, and the build then stops.
 //!   If that folder is another build's, that build has no way to tell, and can publish what was written into it.
+//! - Where a folder with an open file in it can't be renamed (SMB), the lock is let go for the rename. A build that takes
+//!   the folder in that gap has its own file open in it, so the rename fails, or this build finds the lock taken after it.
+//!   Only one that is killed in there, having emptied a part of the folder, is not noticed.
 //! - If the sign alone is removed and another build takes the same folder in such a gap, one file can be hit.
 //!
 //! The lock is an advisory one on the sign, so it is where the build is: every way to write the same `--out`, a
@@ -35,11 +38,13 @@
 
 use std::env;
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, File, OpenOptions, TryLockError};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{self, Path, PathBuf};
 use std::process::Stdio;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::failure::{Code, Failure};
 
@@ -53,6 +58,9 @@ const PROBE: &str = ".rune-web-build.probe";
 const OURS: &str = "rune-web-build ";
 /// What the name of the folder a build works in ends with.
 pub(crate) const PARTIAL: &str = ".partial";
+
+/// How long [`settled`] goes on. Linux closes a file on SMB up to one second after the program did (`closetimeo`).
+const SETTLE: Duration = Duration::from_secs(2);
 
 pub(crate) struct Staging {
     /// The sign, locked until this and every copy of it is closed. `None` when nothing is left to remove.
@@ -80,6 +88,18 @@ fn present<T>(result: io::Result<T>) -> io::Result<Option<T>> {
         Ok(v) => Ok(Some(v)),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
+    }
+}
+
+/// Tries `act` again for [`SETTLE`] while it is `refused`: to SMB, a file closed a moment ago is still in the way.
+#[expect(clippy::disallowed_methods, reason = "the late close of a file on SMB is no event a program can wait for")]
+fn settled(refused: ErrorKind, act: impl Fn() -> io::Result<()>) -> io::Result<()> {
+    let end = Instant::now() + SETTLE;
+    loop {
+        match act() {
+            Err(e) if e.kind() == refused && Instant::now() < end => thread::sleep(Duration::from_millis(20)),
+            done => return done,
+        }
     }
 }
 
@@ -198,12 +218,20 @@ fn removable(dir: &Path) -> io::Result<()> {
         return Ok(());
     }
     let probe = dir.join(PROBE);
-    match OpenOptions::new().write(true).create_new(true).open(&probe) {
+    let made = OpenOptions::new().write(true).create_new(true).open(&probe).map(drop);
+    tried(dir, made, || fs::remove_file(&probe))
+}
+
+/// What making the [`PROBE`] in `dir`, and then `remove`, say about that folder.
+fn tried(dir: &Path, made: io::Result<()>, remove: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+    let at = |what: &str, e: io::Error| io::Error::new(e.kind(), format!("{what} {}: {e}", dir.display()));
+    match made {
         // Left by a killed build: removing it tells as much.
         Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(at("cannot write in", e)),
         _ => {}
     }
-    fs::remove_file(&probe).map_err(|e| at("cannot remove from", e))
+    // Some folders let a file be made and not removed, an append-only one for example.
+    remove().map_err(|e| at(&format!("{PROBE} can't be removed again, so it stays in"), e))
 }
 
 /// Removes what is in the folder `dir` except `last`, the file open as `known` that says the folder is ours.
@@ -262,9 +290,10 @@ fn claim(partial: &Path) -> Result<File, Failure> {
         if !start.is_empty() && start != OURS.as_bytes() {
             return Err(not_ours(partial, SIGN));
         }
-        match sign.try_lock() {
+        match sign.try_lock().map_err(io::Error::from) {
             Ok(()) => {}
-            Err(TryLockError::WouldBlock) => {
+            // SMB says "permission denied" of a lock that is taken. The file is open for writing, so it means nothing else.
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::PermissionDenied) => {
                 return Err(Failure::new(
                     Code::Busy,
                     format!(
@@ -273,7 +302,7 @@ fn claim(partial: &Path) -> Result<File, Failure> {
                     ),
                 ));
             }
-            Err(TryLockError::Error(e)) => return Err(io("cannot lock", &path, &e)),
+            Err(e) => return Err(io("cannot lock", &path, &e)),
         }
         // The build that had it may have finished between our open and our lock: then this is not the sign any more.
         if !holds(partial, SIGN, &sign)? {
@@ -327,13 +356,16 @@ impl Staging {
             inside(&self.out, MARKER, &marker, || {
                 removable(Path::new(".")).map_err(|e| {
                     let out = self.out.display();
-                    Failure::new(Code::Io, format!("cannot remove the earlier bundle {out}: {e}. Nothing was changed: it is still there"))
+                    Failure::new(
+                        Code::Io,
+                        format!("cannot remove the earlier bundle {out}: {e}. Nothing was removed from it: it is still there"),
+                    )
                 })
             })?;
             empty(&self.out, MARKER, marker)?;
         }
         if there {
-            present(fs::remove_dir(&self.out)).map_err(|e| io("cannot remove", &self.out, &e))?;
+            present(settled(ErrorKind::DirectoryNotEmpty, || fs::remove_dir(&self.out))).map_err(|e| io("cannot remove", &self.out, &e))?;
         }
         self.inside(|| {
             fs::write(MARKER, concat!("rune-web-build ", env!("CARGO_PKG_VERSION"), "\n"))
@@ -371,9 +403,35 @@ impl Staging {
         self.sign()?.try_clone().map(Stdio::from).map_err(|e| io("cannot share the lock on", &self.partial, &e))
     }
 
+    /// Renames the folder to `<out>`. SMB renames no folder while a file in it is open, so if that is refused, it is
+    /// tried again, for a moment, with the sign closed, which lets go of the lock. The sign is then opened and locked again, where
+    /// the folder is now; if it is not the same file, or another build has it, the folder is not this build's any more.
+    fn rename(&mut self) -> Result<(), Failure> {
+        let rename = || fs::rename(&self.partial, &self.out);
+        let cannot = |e: io::Error| io("cannot rename to", &self.out, &e);
+        match rename() {
+            Err(e) if e.kind() == ErrorKind::PermissionDenied => {}
+            done => return done.map_err(cannot),
+        }
+        let known = self.sign()?.metadata().map_err(cannot)?;
+        self.sign = None;
+        let renamed = settled(ErrorKind::PermissionDenied, rename);
+        let now = if renamed.is_ok() { &self.out } else { &self.partial };
+        let again = start_of(&now.join(SIGN), OpenOptions::new().read(true).write(true))?.map(|(sign, _)| sign);
+        self.sign =
+            again.filter(|sign| sign.metadata().is_ok_and(|m| (m.dev(), m.ino()) == (known.dev(), known.ino())) && sign.try_lock().is_ok());
+        if self.sign.is_none() {
+            return Err(Failure::new(
+                Code::NotOurs,
+                format!("{} was taken by another build, moved or replaced at the last moment; look at what is there", now.display()),
+            ));
+        }
+        renamed.map_err(cannot)
+    }
+
     /// Makes the finished folder the bundle.
     pub(crate) fn publish(mut self) -> Result<(), Failure> {
-        let renamed = self.check().and_then(|()| fs::rename(&self.partial, &self.out).map_err(|e| io("cannot rename to", &self.out, &e)));
+        let renamed = self.check().and_then(|()| self.rename());
         if let Err(failure) = renamed {
             return Err(self.abandon(failure));
         }
@@ -430,4 +488,30 @@ pub(crate) fn is_partial(out: &Path) -> bool {
     let name = out.file_name().map_or_default(OsStr::as_encoded_bytes);
     // Some file systems don't tell upper from lower case.
     name.to_ascii_lowercase().ends_with(PARTIAL.as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Error, ErrorKind};
+    use std::path::Path;
+
+    use super::{PROBE, tried};
+
+    #[test]
+    fn a_probe_that_stays_is_named_with_its_folder() {
+        for made in [Ok(()), Err(Error::from(ErrorKind::AlreadyExists))] {
+            let failure =
+                tried(Path::new("./snippets"), made, || Err(Error::from(ErrorKind::PermissionDenied))).expect_err("it can't be removed");
+            assert_eq!(failure.kind(), ErrorKind::PermissionDenied);
+            let says = failure.to_string();
+            assert!(says.contains(PROBE) && says.contains("./snippets"), "{says}");
+        }
+    }
+
+    #[test]
+    fn a_folder_nothing_can_be_made_in_is_not_said_to_have_a_probe() {
+        let failure =
+            tried(Path::new("./snippets"), Err(Error::from(ErrorKind::PermissionDenied)), || Ok(())).expect_err("it can't be written in");
+        assert!(!failure.to_string().contains(PROBE), "{failure}");
+    }
 }
