@@ -13,6 +13,8 @@ brotli = { version = "9.1.6", default-features = false, features = ["std"] }
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
 serde_json = { version = "1.0.157", default-features = false, features = ["std"] }
+# The SHA-256 of each chunk in a split build's manifest: Rune's loader refuses a chunk without the right one.
+sha2 = { version = "0.11", default-features = false }
 
 [lints.rust]
 unsafe_code = "forbid"

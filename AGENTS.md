@@ -44,6 +44,9 @@ gh workflow run ci.yml -f job=rust -f ref=<full sha> -f test='test(=name)'
 - `src/bundle.rs`: the output folder, written to `<out>.partial` and renamed, under a lock on a file in that folder; its header is the rule for
   which paths the tool may touch, and what it can't rule out when somebody swaps a folder during a build. `src/compress.rs`: gzip and Brotli, in parallel.
   `src/report.rs`: the text and JSON report.
+- `src/split.rs`: `--split`, Rune's `rune split` around `wasm-bindgen`, and the manifest, written after the copies whose sizes it has.
+  `src/snippets.rs`: the names of `wasm-bindgen`'s snippet folders in a split build.
+  `tests/cli.rs` has only a fake `rune`; that the real one gives `web-build.sh`'s chunks was compared by hand (README, "Measured").
 - `tests/fixtures/hello`: the crate `tests/cli.rs` really builds for wasm; CI installs `wasm-bindgen` (its version is in the
   fixture's lockfile and `ci.yml`) and `wasm-opt` (release and SHA-256 in `ci.yml`) for it; `node`, which the runner has, judges whether the optimized
   module is valid. Without them two tests fail.
@@ -60,5 +63,5 @@ From tinkworks/mek#463, in this order:
 4. The boot check: a pinned headless browser, and a failure on a panic or no first frame within a time limit.
 5. A key over everything the build reads, so an unchanged build answers from the earlier bundle. A property test changes
    each input and expects a new key; a recorded build lists the files that were really opened.
-6. Measured once for steps 1 and 2 (README, "Measured"); `--split` (Rune's `rune split` and manifests, which mek's app
-   ships) is not covered. Measure on mek's app, then `webBuild()` and `webBoot()` in mek, then releases.
+6. Measured once for steps 1 and 2, and for `--split` (README, "Measured"). Still from Rune's script: the loaders, the page and
+   the side assets (#11). Then `webBuild()` and `webBoot()` in mek, then releases.
