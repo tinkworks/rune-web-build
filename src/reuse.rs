@@ -126,8 +126,8 @@ pub(crate) fn record(staging: &Staging, inputs: &Inputs, tracked: &Inputs, made:
 
 /// The key as it is after the build. An error if something in it changed since `before`: then nobody can say which of the
 /// two the build read.
-pub(crate) fn still(before: Key, after: Result<Key, String>) -> Result<Key, String> {
-    match differs(&before.inputs, &after?.inputs) {
+pub(crate) fn still(before: Key, after: &Key) -> Result<Key, String> {
+    match differs(&before.inputs, &after.inputs) {
         Some(names) => Err(format!("changed during the build: {names}")),
         None => Ok(before),
     }

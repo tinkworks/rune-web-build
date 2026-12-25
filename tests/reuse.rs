@@ -112,7 +112,7 @@ impl Fake {
         write(&at("w/.cargo/config.toml"), "include = [\"more.toml\"]\n[build]\nrustc-wrapper = \"wrapper\"\n");
         write(&at("w/.cargo/more.toml"), "[target.wasm32-unknown-unknown]\nlinker = \"tools/linker\"\n");
         write(&at("w/tools/linker"), "a linker");
-        for package in ["app", "dep", "other"] {
+        for package in ["app", "dep", "other", "quiet"] {
             write(&at(&format!("w/{package}/Cargo.toml")), "[package]\n");
             write(&at(&format!("w/{package}/src/lib.rs")), "");
         }
@@ -152,11 +152,15 @@ impl Fake {
         let id = |p: &str| format!("path+file:///w/{p}#0.1.0");
         let package = |p: &str| json!({ "id": id(p), "source": null, "manifest_path": format!("{w}/{p}/Cargo.toml") });
         let metadata = json!({
-            "packages": [package("app"), package("dep"), package("other")],
-            "workspace_members": [id("app"), id("dep"), id("other")],
+            "packages": [package("app"), package("dep"), package("other"), package("quiet")],
+            "workspace_members": [id("app"), id("dep"), id("other"), id("quiet")],
             "resolve": { "nodes": [
-                { "id": id("app"), "deps": [{ "pkg": id("dep"), "dep_kinds": [{ "kind": null }] }] },
+                { "id": id("app"), "deps": [
+                    { "pkg": id("dep"), "dep_kinds": [{ "kind": null }] },
+                    { "pkg": id("quiet"), "dep_kinds": [{ "kind": null }] },
+                ] },
                 { "id": id("dep"), "deps": [] },
+                { "id": id("quiet"), "deps": [] },
                 { "id": id("other"), "deps": [{ "pkg": id("app"), "dep_kinds": [{ "kind": null }] }] },
             ] },
             "workspace_root": w,
@@ -170,11 +174,15 @@ impl Fake {
         write(&Path::new(&release).join("build/app/0/out/app.d"), "app.wasm: app/src/lib.rs\n\n# env-dep:GREETING\n");
         let script = Path::new(&release).join("build/dep/1");
         write(&script.join("run/stdout"), "cargo::rerun-if-changed=../shared/watched\ncargo::rerun-if-env-changed=TWEAK\n");
+        // This one tells cargo of nothing it reads.
+        let quiet = Path::new(&release).join("build/quiet/2");
+        write(&quiet.join("run/stdout"), "cargo::rustc-cfg=quiet\n");
         let messages = [
             json!({ "reason": "build-script-executed", "package_id": id("dep"), "out_dir": script.join("out") }),
+            json!({ "reason": "build-script-executed", "package_id": id("quiet"), "out_dir": quiet.join("out") }),
             json!({ "reason": "compiler-artifact", "package_id": id("app"), "target": { "kind": ["cdylib"], "name": "app" }, "filenames": [format!("{release}/app.wasm")] }),
         ];
-        write(&self.at("says/messages"), &format!("{}\n{}\n", messages[0], messages[1]));
+        write(&self.at("says/messages"), &messages.map(|message| format!("{message}\n")).concat());
     }
 
     fn run(&self, more: &[&str]) -> Output {
@@ -241,6 +249,11 @@ fn change(fake: &mut Fake, name: &str) -> Box<dyn FnOnce(&mut Fake)> {
             let new = Path::new(path).join("new.txt");
             write(&new, "");
             Box::new(move |_| fs::remove_file(new).expect("undo"))
+        }
+        ("left-out", package) => {
+            let new = Path::new(package).join("made");
+            write(&new.join("CACHEDIR.TAG"), "");
+            Box::new(move |_| fs::remove_dir_all(new).expect("undo"))
         }
         ("place", path) => {
             // What was there moves, and a link to it takes its place: the same bytes from elsewhere.
@@ -334,9 +347,12 @@ fn whichever_input_changes_the_key_is_new_and_undone_it_is_the_old_one() {
     for name in ["variable GREETING", "variable TWEAK", "variable RUSTFLAGS", "program rune", "program wasm-opt", "program wasm-bindgen"] {
         assert!(names.contains(name), "{name} is not in the key: {names:#?}");
     }
-    for name in
-        [format!("file {}", fake.at("bin/wrapper").display()), format!("tree {w}/shared/watched"), format!("link {w}/app/src/linked.rs")]
-    {
+    for name in [
+        format!("file {}", fake.at("bin/wrapper").display()),
+        format!("tree {w}/shared/watched"),
+        format!("left-out {w}/quiet"),
+        format!("link {w}/app/src/linked.rs"),
+    ] {
         assert!(names.contains(&name), "{name} is not in the key: {names:#?}");
     }
 
@@ -523,6 +539,72 @@ fn a_watched_folder_that_changes_during_the_build_is_not_reused() {
     let report = report(&fake.run(&[]));
     let why = report["key"]["why"].as_str().expect("why");
     assert!(report["key"]["digest"].is_null() && why.contains("was changed during the build"), "{why}");
+}
+
+/// The same where a link in the watched folder leads: no file that is left is new, only the folder itself.
+#[test]
+fn a_folder_behind_a_link_in_a_watched_one_that_changes_during_the_build_is_not_reused() {
+    let fake = Fake::new("watched-link-meanwhile");
+    let shared = fake.at("w/shared");
+    write(&shared.join("more/a.txt"), "1");
+    write(&shared.join("more/b.txt"), "1");
+    relink(&shared.join("watched/more"), "../more");
+    fake.builds_anew("the first build");
+    fake.reuses("nothing changed");
+    append(&shared.join("more/b.txt"), "2");
+    write(&fake.at("says/build"), "/bin/rm \"$ROOT/w/shared/more/a.txt\"");
+    let report = report(&fake.run(&[]));
+    let why = report["key"]["why"].as_str().expect("why");
+    assert!(report["key"]["digest"].is_null() && why.contains("shared/more was changed during the build"), "{why}");
+}
+
+/// Cargo looks at the whole folder of a package whose build script names nothing, also at what other builds made there.
+#[test]
+fn what_a_build_made_in_a_package_is_in_the_key_only_if_its_build_script_names_nothing() {
+    let fake = Fake::new("left-out");
+    let w = fake.at("w");
+    let marker = "rune-web-build 0.1.0\n";
+    let hold = [("gen/CACHEDIR.TAG", ""), ("deep/bundle/.rune-web-build", marker), (".git/HEAD", ""), ("package/Cargo.toml", "")];
+    for package in ["quiet", "dep"] {
+        for (file, text) in hold {
+            write(&w.join(package).join(file), text);
+            write(&w.join(package).join(file).with_file_name("x.txt"), "1");
+        }
+    }
+    write(&w.join("cache/CACHEDIR.TAG"), "");
+    write(&w.join("cache/x.txt"), "1");
+    relink(&w.join("quiet/linked"), "../cache");
+    fake.builds_anew("the first build");
+    fake.reuses("nothing changed");
+    for file in ["quiet/gen/x.txt", "quiet/deep/bundle/x.txt", "cache/x.txt"] {
+        append(&w.join(file), "2");
+        fake.builds_anew(file);
+        fake.reuses(file);
+    }
+    write(&w.join("quiet/new/CACHEDIR.TAG"), "");
+    fake.builds_anew("such a folder came");
+    fake.reuses("such a folder came");
+    for file in ["quiet/.git/x.txt", "quiet/package/x.txt", "dep/gen/x.txt", "dep/deep/bundle/x.txt"] {
+        append(&w.join(file), "2");
+        fake.reuses(file);
+    }
+}
+
+#[test]
+fn what_a_build_made_in_a_package_and_changes_during_the_build_is_not_reused() {
+    let fake = Fake::new("left-out-meanwhile");
+    for (meanwhile, why) in [
+        ("/bin/rm \"$ROOT/w/quiet/gen/x.txt\"", "gen was changed during the build"),
+        ("echo 2 > \"$ROOT/w/quiet/gen/CACHEDIR.TAG\"", "was written during the build"),
+        ("/bin/rm -r \"$ROOT/w/quiet/gen\"", "came or went during the build"),
+    ] {
+        write(&fake.at("w/quiet/gen/CACHEDIR.TAG"), "");
+        write(&fake.at("w/quiet/gen/x.txt"), "1");
+        write(&fake.at("says/build"), meanwhile);
+        let report = report(&fake.run(&[]));
+        assert!(report["key"]["digest"].is_null(), "{meanwhile}");
+        assert!(report["key"]["why"].as_str().is_some_and(|w| w.contains(why)), "{meanwhile}: {}", report["key"]);
+    }
 }
 
 #[test]

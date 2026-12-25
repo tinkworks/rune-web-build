@@ -362,8 +362,9 @@ fn build_in(args: &BuildArgs, staging: &bundle::Staging, before: Before) -> Resu
     let made = Made { bindgen_version, module_before_opt, module_after_opt, files };
     let start = Instant::now();
     let inputs = before.key.and_then(|key| {
-        let key = reuse::still(key, Key::read(&before.ask))?;
-        let tracked = track::tracked(&messages, &key, started)?;
+        let after = Key::read(&before.ask)?;
+        let key = reuse::still(key, &after)?;
+        let tracked = track::tracked(&messages, &key, &after.left_out, started)?;
         Ok((key.inputs, tracked))
     });
     let (digest, why) = match inputs {

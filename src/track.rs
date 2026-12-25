@@ -3,9 +3,10 @@
 //! down for each crate, so that cargo knows when to build it again; this reads the same notes.
 //!
 //! So it sees what cargo sees. A build script or a macro that reads something and doesn't tell cargo is not seen here
-//! either, unless the file is in its package's folder, which is all in the key.
+//! either, unless the file is in its package's folder. All of that is in the key: what [`walk`] leaves out there is
+//! added here if a build script names nothing.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
@@ -13,7 +14,7 @@ use std::time::SystemTime;
 use serde_json::Value;
 
 use crate::build::name_and_version;
-use crate::key::{As, ENTRY, FILE, Inputs, Key, TREE, add_file, add_place, add_variable, digest, real, text, walk};
+use crate::key::{ENTRY, FILE, Inputs, Key, LEFT_OUT, TREE, add_file, add_place, add_variable, digest, real, text, watched};
 
 /// A line of cargo's output that [`tracked`] needs.
 pub(crate) fn message(line: &str) -> Option<Value> {
@@ -124,11 +125,12 @@ fn unchanged_since(start: SystemTime, inputs: &Inputs) -> Result<(), String> {
     Ok(())
 }
 
-/// The same for `watched` and the folders in it: something came, went or got another name. A folder that holds one of
+/// The same for the folders in `inputs` too: something came, went or got another name. A folder that holds one of
 /// `written` can't tell, since the build itself makes and removes those.
-fn folders_unchanged_since(start: SystemTime, watched: &Path, inputs: &Inputs, written: &[PathBuf]) -> Result<(), String> {
-    let inside = inputs.keys().filter_map(|name| name.strip_prefix(ENTRY)).map(Path::new);
-    for folder in inside.chain([watched]).filter(|folder| !written.iter().any(|w| w.parent() == Some(folder))) {
+fn all_unchanged_since(start: SystemTime, inputs: &Inputs, written: &[PathBuf]) -> Result<(), String> {
+    unchanged_since(start, inputs)?;
+    let folders = inputs.keys().filter_map(|name| name.strip_prefix(ENTRY)).map(Path::new);
+    for folder in folders.filter(|folder| !written.iter().any(|w| w.parent() == Some(folder))) {
         if !fs::metadata(folder).and_then(|m| m.modified()).is_ok_and(|changed| is_before(changed, start)) {
             return Err(format!("{} was changed during the build", folder.display()));
         }
@@ -136,8 +138,15 @@ fn folders_unchanged_since(start: SystemTime, watched: &Path, inputs: &Inputs, w
     Ok(())
 }
 
-/// What the build that said `messages`, begun at `start`, read beside the inputs in `key`.
-pub(crate) fn tracked(messages: &[Value], key: &Key, start: SystemTime) -> Result<Inputs, String> {
+/// What the build that said `messages`, begun at `start`, read beside the inputs in `key`. `left_out` is
+/// [`Key::left_out`] as it is after the build.
+pub(crate) fn tracked(
+    messages: &[Value],
+    key: &Key,
+    left_out: &BTreeMap<PathBuf, BTreeSet<PathBuf>>,
+    start: SystemTime,
+) -> Result<Inputs, String> {
+    let mut found = Inputs::new();
     let (mut files, mut variables, mut generated) = (BTreeSet::new(), BTreeSet::new(), Vec::new());
     for message in messages {
         if message["reason"] == "compiler-artifact" {
@@ -158,12 +167,21 @@ pub(crate) fn tracked(messages: &[Value], key: &Key, start: SystemTime) -> Resul
         };
         let unit = out.parent().unwrap_or(out);
         let output = read(&Some(unit.join("run/stdout")).filter(|p| p.is_file()).unwrap_or_else(|| unit.join("output")))?;
-        files.extend(said(&output, "rerun-if-changed").map(|f| package.join(f)));
-        variables.extend(said(&output, "rerun-if-env-changed").map(str::to_string));
+        let mut names_nothing = true;
+        files.extend(said(&output, "rerun-if-changed").inspect(|_| names_nothing = false).map(|f| package.join(f)));
+        variables.extend(said(&output, "rerun-if-env-changed").inspect(|_| names_nothing = false).map(str::to_string));
+        // Only a package at a path has an entry: the others are pinned.
+        if let Some(folders) = left_out.get(package).filter(|_| names_nothing) {
+            if key.left_out.get(package) != Some(folders) {
+                return Err(format!("a folder that a build made in {} came or went during the build", package.display()));
+            }
+            let now = watched(folders, &key.written)?;
+            all_unchanged_since(start, &now, &key.written)?;
+            found.insert(format!("{LEFT_OUT}{}", text(package)?), digest(&now));
+        }
         generated.push(plain(out));
     }
 
-    let mut found = Inputs::new();
     for variable in variables {
         add_variable(&variable, &mut found);
     }
@@ -187,14 +205,13 @@ pub(crate) fn tracked(messages: &[Value], key: &Key, start: SystemTime) -> Resul
             return Err(format!("cargo watches {}, which is not there: it runs that build script every time", plain.display()));
         };
         add_place(&file, &mut found)?;
-        let mut now = Inputs::new();
         if real.is_dir() {
-            walk(&real, As::Watched, &key.written, &mut now)?;
-            unchanged_since(start, &now)?;
-            folders_unchanged_since(start, &real, &now, &key.written)?;
+            let now = watched([&real], &key.written)?;
+            all_unchanged_since(start, &now, &key.written)?;
             found.insert(format!("{TREE}{}", text(&real)?), digest(&now));
         } else if !key.inputs.contains_key(&format!("{FILE}{}", text(&real)?)) {
             // Only the real path tells: behind a linked folder, `..` in the text can name another file.
+            let mut now = Inputs::new();
             add_file(&real, &mut now)?;
             unchanged_since(start, &now)?;
             found.append(&mut now);

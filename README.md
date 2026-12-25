@@ -120,8 +120,11 @@ What is in the key:
 
 - Every file in the folder of the package and of each package at a path that it is built from with these `--features`, also behind a
   link to a folder; the manifests of the workspace, and of another one that such a package belongs to; `Cargo.lock`, which pins the
-  rest. Not in it are `.git`, cargo's target folders, bundles of this tool, and other packages inside a package's folder. A package of
-  the workspace that yours doesn't use can change without a new build.
+  rest. Not in it are `.git`, folders with a `CACHEDIR.TAG` (cargo's target folders have one), bundles of this tool, and other packages
+  inside a package's folder. A package of the workspace that yours doesn't use can change without a new build.
+- If the build script of a package at a path prints neither `rerun-if-changed` nor `rerun-if-env-changed`, cargo looks at the package's
+  whole folder. Then the folders with a `CACHEDIR.TAG` and the bundles in there are in the key too, also if git ignores them, but for
+  this build's own. So a second target folder in such a package is hashed, and each change in it is a new build.
 - Files outside of these folders that the package includes, and the files, folders and variables that build scripts ask cargo to watch,
   also those of `env!` and `option_env!`. They are read from the notes rustc and cargo leave for each crate. If the path goes through a
   link, where it leads is in the key too. Of a folder that a build script watches, everything in it counts, empty folders too, but for

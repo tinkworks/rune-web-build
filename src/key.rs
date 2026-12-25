@@ -40,8 +40,10 @@ pub(crate) const FILE: &str = "file ";
 pub(crate) const TREE: &str = "tree ";
 pub(crate) const VARIABLE: &str = "variable ";
 pub(crate) const PLACE: &str = "place ";
+/// With a package's folder: what is in the folders that [`As::Package`] leaves out there and cargo doesn't.
+pub(crate) const LEFT_OUT: &str = "left-out ";
 const LINK: &str = "link ";
-/// In a [`TREE`] only: what is there and is neither a file nor a link.
+/// In a [`TREE`] and in [`LEFT_OUT`] only: what is there and is neither a file nor a link.
 pub(crate) const ENTRY: &str = "entry ";
 
 /// Variables with these at the start can change what cargo and the other programs write.
@@ -78,6 +80,8 @@ pub(crate) struct Key {
     pub(crate) cargo_home: PathBuf,
     /// The folder of each package, by its id.
     pub(crate) packages: BTreeMap<String, PathBuf>,
+    /// By the folder of each path package that is built: the folders that [`walk`] left out there and cargo doesn't.
+    pub(crate) left_out: BTreeMap<PathBuf, BTreeSet<PathBuf>>,
     /// Cargo's output folders and this build's own.
     pub(crate) written: Vec<PathBuf>,
 }
@@ -124,7 +128,8 @@ pub(crate) fn add_variable(name: &str, inputs: &mut Inputs) {
 pub(crate) enum As {
     /// Without what any build writes (cargo's folders, and bundles of this tool), `.git`, and other packages inside this
     /// one; those the build reaches are added on their own. A file in one of these that rustc read, or that a build
-    /// script names, is found by [`crate::track`].
+    /// script names, is found by [`crate::track`]. If a build script names nothing, cargo looks at the package's whole
+    /// folder, also at what other builds wrote there: [`walk`] returns those folders, and `track` adds them.
     Package,
     /// The same, but with the packages in it.
     Bundle,
@@ -137,17 +142,31 @@ pub(crate) enum As {
 ///
 /// Cargo follows links to folders, and so does this. What is behind one is named by its real path, so that it doesn't
 /// matter which of several links is met first.
-pub(crate) fn walk(dir: &Path, walked: As, written: &[PathBuf], inputs: &mut Inputs) -> Result<(), String> {
-    walk_new(dir, walked, written, &mut BTreeSet::new(), inputs)
+///
+/// Returns the folders it left out because another build made them.
+pub(crate) fn walk(dir: &Path, walked: As, written: &[PathBuf], inputs: &mut Inputs) -> Result<BTreeSet<PathBuf>, String> {
+    let mut met = Met::default();
+    walk_new(dir, walked, written, &mut met, inputs)?;
+    Ok(met.made)
 }
 
-/// [`walk`], where `linked` are the folders that a link already led to: links can go round in a circle.
-fn walk_new(dir: &Path, walked: As, written: &[PathBuf], linked: &mut BTreeSet<PathBuf>, inputs: &mut Inputs) -> Result<(), String> {
-    let is_left_out = |path: &Path| {
-        let made = || path.join("CACHEDIR.TAG").exists() || bundle::is_ours(path) || path.file_name().is_some_and(|name| name == ".git");
-        let other = || walked == As::Package && path.join("Cargo.toml").exists();
-        written.iter().any(|w| w == path) || (walked != As::Watched && (made() || other()))
+/// The folders that a [`walk`] met.
+#[derive(Default)]
+struct Met {
+    /// Those a link led to: links can go round in a circle.
+    linked: BTreeSet<PathBuf>,
+    /// Those another build made, which were left out.
+    made: BTreeSet<PathBuf>,
+}
+
+fn walk_new(dir: &Path, walked: As, written: &[PathBuf], met: &mut Met, inputs: &mut Inputs) -> Result<(), String> {
+    // Never an input here, whatever a build script says.
+    let is_apart = |path: &Path| {
+        written.iter().any(|w| w == path)
+            || (walked != As::Watched && path.file_name().is_some_and(|name| name == ".git"))
+            || (walked == As::Package && path.join("Cargo.toml").exists())
     };
+    let is_made = |path: &Path| walked != As::Watched && (path.join("CACHEDIR.TAG").exists() || bundle::is_ours(path));
     // A link can lead right into the middle of a build's output.
     let is_output = |path: &Path| written.iter().any(|w| path.starts_with(w) && !dir.starts_with(w));
     for entry in fs::read_dir(dir).map_err(|e| cannot(dir, &e))? {
@@ -162,23 +181,42 @@ fn walk_new(dir: &Path, walked: As, written: &[PathBuf], linked: &mut BTreeSet<P
             inputs.insert(format!("{LINK}{}", text(&path)?), sha256(ends.concat()));
             if path.is_file() {
                 add_file(&path, inputs)?;
-            } else if let Some(end) = end.filter(|end| end.is_dir() && !is_left_out(&path) && !is_left_out(end) && !is_output(end))
-                && linked.insert(end.clone())
-            {
-                walk_new(&end, walked, written, linked, inputs)?;
+            } else if let Some(end) = end.filter(|end| end.is_dir() && !is_apart(&path) && !is_apart(end) && !is_output(end)) {
+                if is_made(&end) {
+                    met.made.insert(end);
+                } else if met.linked.insert(end.clone()) {
+                    if walked == As::Watched {
+                        inputs.insert(format!("{ENTRY}{}", text(&end)?), sha256(""));
+                    }
+                    walk_new(&end, walked, written, met, inputs)?;
+                }
             }
         } else if kind.is_file() {
             add_file(&path, inputs)?;
-        } else if !is_left_out(&path) {
+        } else if is_apart(&path) {
+            // Left out, and nothing to tell of.
+        } else if is_made(&path) {
+            met.made.insert(path);
+        } else {
             if walked == As::Watched {
                 inputs.insert(format!("{ENTRY}{}", text(&path)?), sha256(""));
             }
             if kind.is_dir() {
-                walk_new(&path, walked, written, linked, inputs)?;
+                walk_new(&path, walked, written, met, inputs)?;
             }
         }
     }
     Ok(())
+}
+
+/// Everything in `folders`, each walked [`As::Watched`], and their own names.
+pub(crate) fn watched<'a>(folders: impl IntoIterator<Item = &'a PathBuf>, written: &[PathBuf]) -> Result<Inputs, String> {
+    let mut inputs = Inputs::new();
+    for folder in folders {
+        inputs.insert(format!("{ENTRY}{}", text(folder)?), sha256(""));
+        walk(folder, As::Watched, written, &mut inputs)?;
+    }
+    Ok(inputs)
 }
 
 /// Adds the path that `path` leads to, for one written with links or `..`: it can lead elsewhere while the file it led
@@ -379,7 +417,7 @@ impl Key {
         };
         let reached = reach(&metadata, root);
         let members: BTreeSet<&str> = metadata["workspace_members"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-        let mut packages = BTreeMap::new();
+        let (mut packages, mut left_out) = (BTreeMap::new(), BTreeMap::new());
         for package in all {
             let (Some(id), Some(manifest)) = (package["id"].as_str(), package["manifest_path"].as_str()) else {
                 return Err("cargo metadata has a package without an id or a manifest".to_string());
@@ -391,12 +429,12 @@ impl Key {
                 add_file(manifest, &mut inputs)?;
             }
             if package["source"].is_null() && reached.contains(id) {
-                walk(dir, As::Package, &written, &mut inputs)?;
+                left_out.insert(dir.to_path_buf(), walk(dir, As::Package, &written, &mut inputs)?);
                 add_workspace(manifest, &mut inputs)?;
             }
             packages.insert(id.to_string(), dir.to_path_buf());
         }
-        Ok(Self { inputs, workspace, cargo_home, packages, written })
+        Ok(Self { inputs, workspace, cargo_home, packages, left_out, written })
     }
 
     /// The hash now of `name`, an input that [`crate::track`] found. `None` when it is gone or can't be read.
@@ -408,10 +446,10 @@ impl Key {
             add_file(Path::new(file), &mut inputs).ok()?;
         } else if let Some(place) = name.strip_prefix(PLACE) {
             add_place(Path::new(place), &mut inputs).ok()?;
+        } else if let Some(package) = name.strip_prefix(LEFT_OUT) {
+            return Some(digest(&watched(self.left_out.get(Path::new(package))?, &self.written).ok()?));
         } else {
-            let mut tree = Inputs::new();
-            walk(Path::new(name.strip_prefix(TREE)?), As::Watched, &self.written, &mut tree).ok()?;
-            return Some(digest(&tree));
+            return Some(digest(&watched([&PathBuf::from(name.strip_prefix(TREE)?)], &self.written).ok()?));
         }
         inputs.remove(name)
     }
