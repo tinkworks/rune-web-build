@@ -35,11 +35,11 @@ pub(crate) enum Code {
     /// Another build, or a program it started, is writing to the same output folder.
     Busy = 15,
     /// `--split` was asked for and `rune` is not on `PATH`.
-    RuneMissing = 16,
+    RuneMissing = 18,
     /// `rune` is not the lockfile's revision, or the lockfile doesn't say which one.
-    RuneVersion = 17,
+    RuneVersion = 19,
     /// `rune split` failed, or wrote something that can't be used.
-    SplitFailed = 18,
+    SplitFailed = 20,
 }
 
 #[derive(Debug)]

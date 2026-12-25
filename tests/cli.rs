@@ -1140,37 +1140,37 @@ while [ $# -gt 3 ]; do shift; done; echo \"${1##*/}\" >> \"$PWD/optimized\"; cp 
 }
 
 #[test]
-fn split_without_rune_on_path_is_exit_16_and_cargo_never_runs() {
+fn split_without_rune_on_path_is_exit_18_and_cargo_never_runs() {
     let sb = Sandbox::new("rune-missing");
     sb.old_bundle();
     sb.cargo("touch \"$PWD/cargo-ran\"").good_bindgen().good_rune();
     fs::remove_file(sb.root.join("bin/rune")).expect("remove rune");
     let out = sb.run(&["build", "-p", "app", "--out", "web", "--split"], true);
-    assert_eq!(out.status.code(), Some(16), "{}", stderr(&out));
+    assert_eq!(out.status.code(), Some(18), "{}", stderr(&out));
     assert!(stderr(&out).contains("-p rune-cli"), "{}", stderr(&out));
     assert!(!sb.proj().join("cargo-ran").exists());
     sb.nothing_left_behind();
 }
 
 #[test]
-fn a_rune_that_is_not_the_lockfiles_is_exit_17() {
+fn a_rune_that_is_not_the_lockfiles_is_exit_19() {
     let sb = Sandbox::new("rune-version");
     sb.cargo("touch \"$PWD/cargo-ran\"").good_bindgen();
     for version in ["rune 0.0.1 (0123456789ab)", "rune 0.0.1"] {
         sb.rune(version, "exit 1");
         let out = sb.run(&["build", "-p", "app", "--out", "web", "--split"], true);
-        assert_eq!(out.status.code(), Some(17), "{version}: {}", stderr(&out));
+        assert_eq!(out.status.code(), Some(19), "{version}: {}", stderr(&out));
         assert!(stderr(&out).contains("85ff08c8e227c109537c6e6c2aa177ff53583ddd"), "{}", stderr(&out));
     }
     fs::write(sb.proj().join("Cargo.lock"), LOCK).expect("a lockfile without rune");
     let out = sb.run(&["build", "-p", "app", "--out", "web", "--split"], true);
-    assert_eq!(out.status.code(), Some(17), "{}", stderr(&out));
+    assert_eq!(out.status.code(), Some(19), "{}", stderr(&out));
     assert!(!sb.proj().join("cargo-ran").exists());
     sb.nothing_left_behind();
 }
 
 #[test]
-fn a_rune_split_that_fails_or_names_a_bad_file_is_exit_18() {
+fn a_rune_split_that_fails_or_names_a_bad_file_is_exit_20() {
     let sb = Sandbox::new("rune-fails");
     sb.good_cargo().good_bindgen();
     let writes = |file: &str| {
@@ -1183,7 +1183,7 @@ fn a_rune_split_that_fails_or_names_a_bad_file_is_exit_18() {
         let out = sb.run(&["build", "-p", "app", "--out", "web", "--split"], true);
         assert_ne!(out.status.code(), Some(0), "{split}");
         if !split.contains("app.js") {
-            assert_eq!(out.status.code(), Some(18), "{split}: {}", stderr(&out));
+            assert_eq!(out.status.code(), Some(20), "{split}: {}", stderr(&out));
         }
         assert!(sb.proj().join("app.wasm").is_file(), "{split}: cargo's file is still there");
         sb.nothing_left_behind();

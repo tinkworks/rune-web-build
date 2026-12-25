@@ -129,9 +129,9 @@ rune-web-build build -p mek-app --name app-webgl --split --chunk-tag webgl --fea
 | 13 | Reading or writing the bundle failed, or there was nothing to compress |
 | 14 | `--out` or `<out>.partial` is something this tool didn't write: nothing was changed. Or one of them was moved, removed or replaced during the build: there is no bundle of this build, and what is there now was left |
 | 15 | Another build, or a program it started, is writing to the same `--out`; nothing was changed |
-| 16 | `--split` asked for and `rune` is not on `PATH` |
-| 17 | `rune` is not of the revision in `Cargo.lock`, or `Cargo.lock` has no Rune, several, or one without a revision |
-| 18 | `rune split` failed, or wrote files or a manifest that can't be used |
+| 18 | `--split` asked for and `rune` is not on `PATH` |
+| 19 | `rune` is not of the revision in `Cargo.lock`, or `Cargo.lock` has no Rune, several, or one without a revision |
+| 20 | `rune split` failed, or wrote files or a manifest that can't be used |
 | other | cargo's own exit code when `cargo build` fails (101 for a compile error), kept as it is |
 
 ## Measured
