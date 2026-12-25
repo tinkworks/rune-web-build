@@ -142,7 +142,8 @@ Good to know:
   another path is built again.
 - It sees what cargo sees. A build script or macro that reads something outside its package and doesn't tell cargo (the time, the network,
   the output of `git`) is not seen, as it isn't by `cargo build`.
-- A build is never reused, and the report says why, if something in the key changed while it ran, if a build script watches a file that
+- A build is never reused, and the report says why, if something in the key changed while it ran (also if it was changed back: the
+  time of the last write of each file and link tells), if a build script watches a file that
   isn't there (cargo runs it every time), if cargo left no notes, or if the toolchain was built from source.
 - The record has paths and names of variables, and hashes, never values. Keep files that start with a dot off a public web server.
 - `tests/reuse.rs` changes each input of a recorded key and expects a new one, and holds the key against every file a real

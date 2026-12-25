@@ -728,6 +728,41 @@ fn a_build_that_cannot_be_judged_is_never_reused() {
     fake.reuses("everything known again");
 }
 
+/// The module can have what was there for a while, though each hash is the same before and after the build.
+#[test]
+fn what_changes_during_the_build_and_is_changed_back_is_not_reused() {
+    let fake = Fake::new("changed-back");
+    let shared = fake.at("w/shared");
+    write(&shared.join("v1/text.txt"), "1");
+    write(&shared.join("v2/text.txt"), "2");
+    relink(&shared.join("now"), "v1");
+    let release = fake.at("w/target/wasm32-unknown-unknown/release");
+    let note = format!("{}: app/src/lib.rs app/src/../../shared/now/text.txt\n", release.join("app.wasm").display());
+    write(&release.join("app.d"), &note);
+    fake.builds_anew("the first build");
+    fake.reuses("nothing changed");
+
+    let edit = |file: &str| format!("was=$(cat \"$ROOT/{file}\"); echo x >> \"$ROOT/{file}\"; printf '%s\\n' \"$was\" > \"$ROOT/{file}\"");
+    let lead = |link: &str, to: &str, back: &str| format!("ln -sfn {to} \"$ROOT/{link}\"; ln -sfn {back} \"$ROOT/{link}\"");
+    write(&fake.at("w/app/src/lib.rs"), "// 1\n");
+    for (what, meanwhile, why) in [
+        ("a source", edit("w/app/src/lib.rs"), "app/src/lib.rs was written during the build"),
+        ("a config file", edit("w/.cargo/config.toml"), "config.toml was written during the build"),
+        ("a program", edit("bin/wasm-bindgen"), "wasm-bindgen was written during the build"),
+        ("a link in a package", lead("w/app/src/linked.rs", "../Cargo.toml", "lib.rs"), "linked.rs was made during the build"),
+        ("a link on the way to a file", lead("w/shared/now", "v2", "v1"), "shared/now was made during the build"),
+    ] {
+        write(&fake.at("says/build"), &meanwhile);
+        // The first of these runs has a new source; in the others nothing but the record is missing.
+        let report = report(&fake.run(&[]));
+        assert_eq!((&report["reused"], &report["key"]["digest"]), (&json!(false), &Value::Null), "{what}: {}", report["key"]);
+        assert!(report["key"]["why"].as_str().is_some_and(|w| w.contains(why)), "{what}: {}", report["key"]);
+    }
+    write(&fake.at("says/build"), "");
+    fake.builds_anew("nothing changes meanwhile");
+    fake.reuses("nothing changes meanwhile");
+}
+
 #[test]
 fn a_reused_bundle_is_held_against_the_budget_of_this_run() {
     let fake = Fake::new("budget");

@@ -42,7 +42,7 @@ pub(crate) const VARIABLE: &str = "variable ";
 pub(crate) const PLACE: &str = "place ";
 /// With a package's folder: what is in the folders that [`As::Package`] leaves out there and cargo doesn't.
 pub(crate) const LEFT_OUT: &str = "left-out ";
-const LINK: &str = "link ";
+pub(crate) const LINK: &str = "link ";
 /// In a [`TREE`] and in [`LEFT_OUT`] only: what is there and is neither a file nor a link.
 pub(crate) const ENTRY: &str = "entry ";
 
@@ -78,6 +78,8 @@ pub(crate) struct Key {
     pub(crate) inputs: Inputs,
     pub(crate) workspace: PathBuf,
     pub(crate) cargo_home: PathBuf,
+    /// The programs the build runs after cargo.
+    pub(crate) programs: Vec<PathBuf>,
     /// The folder of each package, by its id.
     pub(crate) packages: BTreeMap<String, PathBuf>,
     /// By the folder of each path package that is built: the folders that [`walk`] left out there and cargo doesn't.
@@ -373,12 +375,14 @@ impl Key {
         }
         let me = env::current_exe().map_err(|e| format!("cannot find this program: {e}"))?;
         inputs.insert("program rune-web-build".to_string(), sha256(fs::read(&me).map_err(|e| cannot(&me, &e))?));
+        let mut programs = Vec::new();
         for program in &ask.programs {
             let path = on_path(program).ok_or_else(|| format!("{program} is not on PATH"))?;
             // Both: the program on `PATH` can be a small one that picks the real one.
             let says = Command::new(&path).arg("--version").stdin(Stdio::null()).output().map_err(|e| cannot(&path, &e))?;
             let bytes = fs::read(&path).map_err(|e| cannot(&path, &e))?;
             inputs.insert(format!("program {program}"), sha256([&says.stdout[..], &bytes].concat()));
+            programs.push(path);
         }
         let rustc = version(&env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))?;
         let host = rustc.lines().find_map(|l| l.strip_prefix("host: ")).ok_or("rustc -vV names no host")?;
@@ -434,7 +438,7 @@ impl Key {
             }
             packages.insert(id.to_string(), dir.to_path_buf());
         }
-        Ok(Self { inputs, workspace, cargo_home, packages, left_out, written })
+        Ok(Self { inputs, workspace, cargo_home, programs, packages, left_out, written })
     }
 
     /// The hash now of `name`, an input that [`crate::track`] found. `None` when it is gone or can't be read.
@@ -462,6 +466,30 @@ pub(crate) fn real(path: &Path) -> Result<Option<PathBuf>, String> {
         Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(None),
         Err(e) => Err(cannot(path, &e)),
     }
+}
+
+/// Each link that leads to what is at `path`: on the way there, at its end, and where another link led.
+pub(crate) fn links_to(path: &Path) -> Result<Vec<PathBuf>, String> {
+    let parts = |path: &Path| path.components().rev().map(|part| part.as_os_str().to_owned()).collect::<Vec<_>>();
+    let (mut links, mut at, mut rest) = (Vec::new(), PathBuf::new(), parts(path));
+    while let Some(part) = rest.pop() {
+        if part == ".." {
+            // No link is left in `at`, so this is the folder above.
+            at.pop();
+            continue;
+        }
+        at.push(part);
+        if at.is_symlink() {
+            // As many as Linux follows. More of them go round in a circle.
+            if links.len() == 40 {
+                return Err(format!("{} leads through too many links", path.display()));
+            }
+            rest.extend(parts(&fs::read_link(&at).map_err(|e| cannot(&at, &e))?));
+            links.push(at.clone());
+            at.pop();
+        }
+    }
+    Ok(links)
 }
 
 /// The real path of `folder`, which may not be there yet; the folder it is in is.

@@ -14,7 +14,9 @@ use std::time::SystemTime;
 use serde_json::Value;
 
 use crate::build::name_and_version;
-use crate::key::{ENTRY, FILE, Inputs, Key, LEFT_OUT, TREE, add_file, add_place, add_variable, digest, real, text, watched};
+use crate::key::{
+    ENTRY, FILE, Inputs, Key, LEFT_OUT, LINK, PLACE, TREE, add_file, add_place, add_variable, digest, links_to, real, text, watched,
+};
 
 /// A line of cargo's output that [`tracked`] needs.
 pub(crate) fn message(line: &str) -> Option<Value> {
@@ -115,11 +117,35 @@ fn is_before(written: SystemTime, start: SystemTime) -> bool {
     if written.subsec_nanos() == 0 { written.as_secs() < start.as_secs() } else { written < start }
 }
 
-/// An error if a file in `inputs` was written after `start`: then the build may have read what was there before.
-fn unchanged_since(start: SystemTime, inputs: &Inputs) -> Result<(), String> {
-    for file in inputs.keys().filter_map(|name| name.strip_prefix(FILE)) {
-        if !fs::metadata(file).and_then(|m| m.modified()).is_ok_and(|written| is_before(written, start)) {
-            return Err(format!("{file} was written during the build"));
+/// An error if the file at `path` was written after `start`: then the build may have read what was there before, also if
+/// it is the same again now.
+fn file_unchanged_since(start: SystemTime, path: &Path) -> Result<(), String> {
+    if fs::metadata(path).and_then(|m| m.modified()).is_ok_and(|written| is_before(written, start)) {
+        return Ok(());
+    }
+    Err(format!("{} was written during the build", path.display()))
+}
+
+/// The same for the links that lead to `path`: one may have led elsewhere. Those in one of `written` are the build's own.
+fn links_unchanged_since(start: SystemTime, path: &Path, written: &[PathBuf]) -> Result<(), String> {
+    for link in links_to(path)?.iter().filter(|link| !written.iter().any(|w| link.starts_with(w))) {
+        if !fs::symlink_metadata(link).and_then(|m| m.modified()).is_ok_and(|made| is_before(made, start)) {
+            return Err(format!("the link {} was made during the build", link.display()));
+        }
+    }
+    Ok(())
+}
+
+/// An error if a file or a link in `inputs` was written after `start`.
+fn unchanged_since(start: SystemTime, inputs: &Inputs, written: &[PathBuf]) -> Result<(), String> {
+    for name in inputs.keys() {
+        if let Some(file) = name.strip_prefix(FILE).map(Path::new) {
+            file_unchanged_since(start, file)?;
+            if file.is_symlink() {
+                links_unchanged_since(start, file, written)?;
+            }
+        } else if let Some(path) = name.strip_prefix(LINK).or_else(|| name.strip_prefix(PLACE)) {
+            links_unchanged_since(start, Path::new(path), written)?;
         }
     }
     Ok(())
@@ -128,7 +154,7 @@ fn unchanged_since(start: SystemTime, inputs: &Inputs) -> Result<(), String> {
 /// The same for the folders in `inputs` too: something came, went or got another name. A folder that holds one of
 /// `written` can't tell, since the build itself makes and removes those.
 fn all_unchanged_since(start: SystemTime, inputs: &Inputs, written: &[PathBuf]) -> Result<(), String> {
-    unchanged_since(start, inputs)?;
+    unchanged_since(start, inputs, written)?;
     let folders = inputs.keys().filter_map(|name| name.strip_prefix(ENTRY)).map(Path::new);
     for folder in folders.filter(|folder| !written.iter().any(|w| w.parent() == Some(folder))) {
         if !fs::metadata(folder).and_then(|m| m.modified()).is_ok_and(|changed| is_before(changed, start)) {
@@ -211,13 +237,23 @@ pub(crate) fn tracked(
             found.insert(format!("{TREE}{}", text(&real)?), digest(&now));
         } else if !key.inputs.contains_key(&format!("{FILE}{}", text(&real)?)) {
             // Only the real path tells: behind a linked folder, `..` in the text can name another file.
-            let mut now = Inputs::new();
-            add_file(&real, &mut now)?;
-            unchanged_since(start, &now)?;
-            found.append(&mut now);
+            add_file(&real, &mut found)?;
         }
     }
     found.retain(|name, _| !key.inputs.contains_key(name));
+
+    // That the hashes are the same before and after doesn't tell: something can change and be changed back.
+    let mut written = key.written.clone();
+    for folder in &key.written {
+        written.extend(real(folder)?);
+    }
+    for inputs in [&key.inputs, &found] {
+        unchanged_since(start, inputs, &written)?;
+    }
+    for program in &key.programs {
+        file_unchanged_since(start, program)?;
+        links_unchanged_since(start, program, &written)?;
+    }
     Ok(found)
 }
 
