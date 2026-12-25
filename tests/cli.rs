@@ -1142,3 +1142,203 @@ fn help_does_not_say_the_tool_downloads_nothing() {
     assert!(!text.contains("downloads nothing"), "cargo may fetch crates: {text}");
     assert!(text.contains("never downloads wasm-bindgen"), "{text}");
 }
+
+// The boot check. The tests that load a page need the pinned browser on `PATH`, and fail without it: CI installs it.
+
+const BROWSER: &str = "chrome-headless-shell";
+
+/// Runs `boot` on the folder `web/` with `page` as its `index.html`, in the real browser.
+fn boot(sb: &Sandbox, page: &str, args: &[&str]) -> Output {
+    fs::create_dir_all(sb.out_dir()).expect("make web");
+    fs::write(sb.out_dir().join("index.html"), page).expect("write page");
+    let path = format!("{}:{}", sb.root.join("bin").display(), std::env::var("PATH").expect("PATH"));
+    Command::new(BIN).args(["boot", "web"]).args(args).current_dir(sb.proj()).env("PATH", path).output().expect("run rune-web-build")
+}
+
+/// A page with a canvas on which `script` can draw: `gl` is its WebGL2 context, `draw()` draws a triangle on it.
+fn webgl_page(script: &str) -> String {
+    format!(
+        "<!doctype html><canvas></canvas><script>
+const gl = document.querySelector('canvas').getContext('webgl2');
+const program = gl.createProgram();
+for (const [type, source] of [[gl.VERTEX_SHADER, 'void main() {{ gl_Position = vec4(gl_VertexID % 2, gl_VertexID / 2, 0, 1); }}'],
+    [gl.FRAGMENT_SHADER, 'precision lowp float; out vec4 c; void main() {{ c = vec4(1); }}']]) {{
+  const shader = gl.createShader(type);
+  gl.shaderSource(shader, '#version 300 es\\n' + source); gl.compileShader(shader); gl.attachShader(program, shader);
+}}
+gl.linkProgram(program); gl.useProgram(program);
+const draw = () => gl.drawArrays(gl.TRIANGLES, 0, 3);
+{script}
+</script>"
+    )
+}
+
+fn step<'a>(report: &'a Value, name: &str) -> &'a Value {
+    report["steps"].as_array().expect("steps").iter().find(|s| s["name"] == name).expect("the step")
+}
+
+/// The real thing: the fixture is built for wasm and started in the pinned browser, once as it is and once with the
+/// feature that makes it panic.
+#[test]
+fn the_fixture_boots_and_one_that_panics_is_exit_25() {
+    let sb = Sandbox::new("real-boot");
+    let build_and_boot = |features: &str| {
+        let out_dir = sb.root.join("bundle");
+        let out = Command::new(BIN)
+            .args(["build", "-p", "hello", "--features", features, "--out"])
+            .arg(&out_dir)
+            .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hello"))
+            .env("CARGO_TARGET_DIR", sb.root.join("target"))
+            .output()
+            .expect("run rune-web-build");
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+        Command::new(BIN).arg("boot").arg(&out_dir).arg("--json").output().expect("run rune-web-build")
+    };
+
+    let out = build_and_boot("");
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let report: Value = serde_json::from_slice(&out.stdout).expect("stdout is JSON");
+    assert_eq!(report["own_page"], false);
+    assert_eq!(step(&report, "webgl2")["ran"], true);
+    let (check, frame) = (report["seconds"].as_f64().expect("time"), step(&report, "webgl2")["seconds"].as_f64().expect("time"));
+    assert!(frame > 0.0 && check > frame, "{report}");
+
+    let out = build_and_boot("panics");
+    assert_eq!(out.status.code(), Some(25), "{}", stderr(&out));
+    assert!(stderr(&out).contains("this fixture panics at start"), "{}", stderr(&out));
+    assert!(out.stdout.is_empty(), "no report of a check that failed");
+}
+
+#[test]
+fn the_app_sees_webgpu_only_on_the_webgpu_path() {
+    let sb = Sandbox::new("boot-paths");
+    let page = webgl_page(
+        "if (!('gpu' in navigator)) draw(); else (async () => {
+  const device = await (await navigator.gpu.requestAdapter()).requestDevice();
+  const context = document.body.appendChild(document.createElement('canvas')).getContext('webgpu');
+  context.configure({ device, format: navigator.gpu.getPreferredCanvasFormat() });
+  const encoder = device.createCommandEncoder();
+  const view = context.getCurrentTexture().createView();
+  encoder.beginRenderPass({ colorAttachments: [{ view, loadOp: 'clear', storeOp: 'store' }] }).end();
+  device.queue.submit([encoder.finish()]);
+})();",
+    );
+    let out = boot(&sb, &page, &["--json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let report: Value = serde_json::from_slice(&out.stdout).expect("stdout is JSON");
+    assert_eq!(report["own_page"], true);
+    assert_eq!(step(&report, "webgl2")["ran"], true);
+    assert_eq!(step(&report, "webgpu")["note"], "to the first frame, drawn with webgpu");
+
+    let out = boot(&sb, &page, &["--gpu", "webgpu"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    // An app that has only the other path is not a pass for the one that was asked for.
+    let out = boot(&sb, &webgl_page("draw();"), &["--gpu", "webgpu"]);
+    assert_eq!(out.status.code(), Some(26), "{}", stderr(&out));
+}
+
+#[test]
+fn a_machine_without_webgpu_is_reported_or_exit_27_when_it_was_asked_for() {
+    let sb = Sandbox::new("boot-no-webgpu");
+    let real = std::env::split_paths(&std::env::var_os("PATH").expect("PATH")).map(|d| d.join(BROWSER)).find(|p| p.is_file());
+    let real = real.expect("the pinned browser on PATH");
+    // On Linux the browser has no adapter without that flag.
+    sb.fake(
+        BROWSER,
+        &format!(
+            "for a; do shift; [ \"$a\" = --enable-unsafe-webgpu ] || set -- \"$@\" \"$a\"; done; exec '{}' \"$@\" --disable-features=WebGPU",
+            real.display()
+        ),
+    );
+    let out = boot(&sb, &webgl_page("draw();"), &["--json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let report: Value = serde_json::from_slice(&out.stdout).expect("stdout is JSON");
+    assert_eq!(step(&report, "webgpu")["ran"], false);
+    assert!(step(&report, "webgpu")["note"].as_str().expect("note").contains("no WebGPU adapter"));
+    let out = boot(&sb, &webgl_page("draw();"), &["--gpu", "webgpu"]);
+    assert_eq!(out.status.code(), Some(27), "{}", stderr(&out));
+}
+
+#[test]
+fn a_page_without_a_first_frame_is_exit_26_and_says_what_it_can() {
+    let check = |folder: &str, script: &str| {
+        let page = webgl_page(&format!("console.error('no font'); fetch('gone.json').then(() => {{ {script} }});"));
+        let out = boot(&Sandbox::new(folder), &page, &["--timeout", "2"]);
+        assert_eq!(out.status.code(), Some(26), "{script}: {}", stderr(&out));
+        for says in ["within 2 s on the webgl2 path", "no font", "/gone.json"] {
+            assert!(stderr(&out).contains(says), "{script}: {says}: {}", stderr(&out));
+        }
+    };
+    // Side by side: each one waits for the whole limit.
+    std::thread::scope(|s| {
+        s.spawn(|| check("boot-nothing", ""));
+        s.spawn(|| check("boot-clear-alone", "gl.clear(gl.COLOR_BUFFER_BIT);"));
+        s.spawn(|| check("boot-not-on-the-canvas", "gl.bindFramebuffer(gl.FRAMEBUFFER, gl.createFramebuffer()); draw();"));
+        s.spawn(|| check("boot-canvas-not-in-the-page", "gl.canvas.remove(); draw();"));
+        s.spawn(|| check("boot-endless-loop", "draw(); for (;;);"));
+    });
+}
+
+#[test]
+fn an_error_nothing_caught_is_exit_25_also_right_after_the_first_draw() {
+    let sb = Sandbox::new("boot-throws");
+    for script in [
+        "throw new Error('boom');",
+        "Promise.reject(new Error('boom'));",
+        "draw(); throw new Error('boom');",
+        "draw(); requestAnimationFrame(() => { throw new Error('boom'); });",
+        "try { console.error('panicked at a.rs:1:1: boom'); throw 1; } catch {} draw();",
+    ] {
+        let out = boot(&sb, &webgl_page(script), &["--gpu", "webgl2"]);
+        assert_eq!(out.status.code(), Some(25), "{script}: {}", stderr(&out));
+        assert!(stderr(&out).contains("boom"), "{script}: {}", stderr(&out));
+    }
+}
+
+#[test]
+fn a_missing_browser_is_exit_21_and_another_version_exit_22_and_both_name_the_pinned_archive() {
+    let sb = Sandbox::new("boot-browser");
+    sb.old_bundle();
+    fs::write(sb.out_dir().join("app.js"), "").expect("write glue");
+    let missing = sb.run(&["boot", "web"], false);
+    assert_eq!(missing.status.code(), Some(21), "{}", stderr(&missing));
+    sb.fake(BROWSER, "echo 'Google Chrome for Testing 1.2.3.4'");
+    let other = sb.run(&["boot", "web"], false);
+    assert_eq!(other.status.code(), Some(22), "{}", stderr(&other));
+    assert!(stderr(&other).contains("1.2.3.4"));
+    for out in [missing, other] {
+        let says = stderr(&out);
+        assert!(says.contains("https://storage.googleapis.com/chrome-for-testing-public/") && says.contains("SHA-256"), "{says}");
+    }
+}
+
+#[test]
+fn a_browser_that_ends_early_is_exit_23_with_what_it_said() {
+    let sb = Sandbox::new("boot-browser-ends");
+    let version = Command::new(BROWSER).arg("--version").output().expect("the pinned browser on PATH");
+    let version = String::from_utf8_lossy(&version.stdout).trim().to_string();
+    sb.fake(
+        BROWSER,
+        &format!("if [ \"$1\" = --version ]; then echo '{version}'; exit 0; fi; echo 'libnss3.so: cannot open' >&2; exit 127"),
+    );
+    let out = boot(&sb, "", &[]);
+    assert_eq!(out.status.code(), Some(23), "{}", stderr(&out));
+    assert!(stderr(&out).contains("libnss3.so: cannot open"), "{}", stderr(&out));
+}
+
+#[test]
+fn a_folder_with_no_or_several_apps_is_exit_24() {
+    let sb = Sandbox::new("boot-no-bundle");
+    let boots = |says: &str| {
+        let out = sb.run(&["boot", "web"], false);
+        assert_eq!(out.status.code(), Some(24), "{}", stderr(&out));
+        assert!(stderr(&out).contains(says), "{says}: {}", stderr(&out));
+    };
+    boots("cannot boot web");
+    sb.old_bundle();
+    boots("not a bundle");
+    for file in ["app.js", "two.js", "two_bg.wasm"] {
+        fs::write(sb.out_dir().join(file), "").expect("write");
+    }
+    boots("2 modules (app, two)");
+}

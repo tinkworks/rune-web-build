@@ -8,3 +8,19 @@ at = [
     { file = "Cargo.toml", pattern = '^rust-version = "(.+)"' },
     { file = "clippy.toml", pattern = '^msrv = "(.+)"' },
 ]
+
+[[agree]]
+id = "browser-version"
+why = "CI must test the browser release that boot accepts"
+at = [
+    { file = "src/tools.rs", pattern = 'BROWSER_VERSION: &str = "(.+)"' },
+    { file = ".github/workflows/ci.yml", pattern = 'BROWSER_VERSION: ([0-9.]+)' },
+]
+
+[[agree]]
+id = "browser-sha256"
+why = "CI must check the browser's archive against the SHA-256 that boot tells people to check"
+at = [
+    { file = "src/tools.rs", pattern = '"linux64", "([0-9a-f]{64})"' },
+    { file = ".github/workflows/ci.yml", pattern = 'BROWSER_SHA256: ([0-9a-f]{64})' },
+]
