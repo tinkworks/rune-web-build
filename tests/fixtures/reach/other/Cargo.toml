@@ -1,0 +1,6 @@
+# Nothing `app` needs: a change in its sources changes nothing.
+[package]
+name = "other"
+version = "0.1.0"
+edition = "2024"
+publish = false

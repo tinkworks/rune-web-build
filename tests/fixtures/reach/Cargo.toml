@@ -1,0 +1,6 @@
+# Its own workspace: tests/reuse.rs copies it, builds `app` for the browser and looks at every file that was opened.
+# What `app` is built from comes from each kind of place a package can read.
+[workspace]
+members = ["app", "dep", "other"]
+exclude = ["outside"]
+resolver = "3"

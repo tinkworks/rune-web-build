@@ -1,0 +1,934 @@
+//! The key over everything a build reads, seen from outside. With fake programs, each input in the key is changed
+//! and has to give a new one. With the real ones, `strace` lists the files a build opens, and each has to be in the key.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use serde_json::{Value, json};
+
+const BIN: &str = env!("CARGO_BIN_EXE_rune-web-build");
+const RECORD: &str = ".rune-web-build.key";
+
+/// An empty folder under `CARGO_TARGET_TMPDIR`. Its real path, as cargo writes paths.
+fn scratch(name: &str) -> PathBuf {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("reuse").join(name);
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).expect("make scratch");
+    fs::canonicalize(root).expect("scratch")
+}
+
+fn write(path: &Path, text: &str) {
+    fs::create_dir_all(path.parent().expect("parent")).expect("make folder");
+    fs::write(path, text).expect("write");
+}
+
+fn append(path: &Path, text: &str) {
+    let mut now = fs::read(path).expect("read");
+    now.extend(text.as_bytes());
+    fs::write(path, now).expect("write");
+}
+
+fn copy(from: &Path, to: &Path) {
+    fs::create_dir_all(to).expect("make folder");
+    for entry in fs::read_dir(from).expect("read folder") {
+        let entry = entry.expect("entry");
+        let target = to.join(entry.file_name());
+        if entry.file_type().expect("type").is_dir() {
+            copy(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), target).expect("copy");
+        }
+    }
+}
+
+fn report(out: &Output) -> Value {
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    serde_json::from_slice(&out.stdout).expect("stdout is JSON")
+}
+
+fn record(bundle: &Path) -> Value {
+    serde_json::from_slice(&fs::read(bundle.join(RECORD)).expect("record")).expect("the record is JSON")
+}
+
+/// The names of everything in the key of `bundle`.
+fn inputs(bundle: &Path) -> BTreeSet<String> {
+    let record = record(bundle);
+    ["inputs", "tracked"].iter().flat_map(|part| record[part].as_object().expect("object").keys().cloned().collect::<Vec<_>>()).collect()
+}
+
+// With fake programs.
+
+/// A workspace like the fixture `reach`, with a cargo that answers from files in `says/` and leaves the notes the real
+/// one does. Nothing of the caller's environment is in it.
+struct Fake {
+    root: PathBuf,
+    program: PathBuf,
+    /// The build's flags, and its variables beside `PATH` and `HOME`.
+    flags: BTreeMap<&'static str, String>,
+    variables: BTreeMap<String, String>,
+}
+
+const CARGO: &str = r#"case "$1" in
+-vV) cat "$ROOT/says/cargo" ;;
+locate-project) echo "$ROOT/w/Cargo.toml" ;;
+metadata) cat "$ROOT/says/metadata" ;;
+build) echo ran >> "$ROOT/built"; . "$ROOT/says/build"; cat "$ROOT/says/messages" ;;
+esac"#;
+
+const BINDGEN: &str = r#"if [ "$1" = --version ]; then echo 'wasm-bindgen 0.2.129'; exit 0; fi
+while [ $# -gt 1 ]; do case "$1" in --out-dir) dir=$2;; --out-name) name=$2;; esac; shift; done
+cp "$1" "$dir/${name}_bg.wasm"; echo 'export {};' > "$dir/$name.js""#;
+
+const WASM_OPT: &str = r#"if [ "$1" = --version ]; then echo 'wasm-opt version 126 (version_126)'; exit 0; fi
+while [ $# -gt 3 ]; do shift; done; cp "$1" "$3""#;
+
+const RUNE: &str = r#"if [ "$1" = --version ]; then echo 'rune 0.0.1 (85ff08c8e227)'; exit 0; fi
+if [ "$2" = --finalize-manifest ]; then exit 0; fi
+/bin/mkdir "$4"; /bin/cp "$2" "$4/main.wasm"
+echo '{"build_id":"0","chunks":[],"main":{"file":"main.wasm"},"shared":null}' > "$4/split-manifest.json""#;
+
+impl Fake {
+    fn new(name: &str) -> Self {
+        let root = scratch(name);
+        let at = |path: &str| root.join(path);
+        for (program, script) in [("cargo", CARGO), ("rustc", "cat \"$ROOT/says/rustc\""), ("cc", "cat \"$ROOT/says/cc\"")] {
+            Self::program(&root, program, script);
+        }
+        for (program, script) in [("wasm-bindgen", BINDGEN), ("wasm-opt", WASM_OPT), ("rune", RUNE), ("wrapper", "exec \"$@\"")] {
+            Self::program(&root, program, script);
+        }
+        write(&at("says/cargo"), "cargo 1.100.1\nhost: here\n");
+        write(&at("says/rustc"), "rustc 1.100.1\nhost: here\n");
+        write(&at("says/cc"), "cc 1\n");
+        write(&at("says/build"), "");
+
+        let lock = "version = 4\n\n[[package]]\nname = \"wasm-bindgen\"\nversion = \"0.2.129\"\n\n[[package]]\nname = \"rune\"\nversion = \"0.0.1\"\nsource = \"git+https://host/rune#85ff08c8e227c109537c6e6c2aa177ff53583ddd\"\n";
+        write(&at("w/Cargo.lock"), lock);
+        write(&at("w/Cargo.toml"), "[workspace]\n");
+        write(&at("w/rust-toolchain.toml"), "[toolchain]\nchannel = \"1.100.1\"\n");
+        write(&at("w/.cargo/config.toml"), "include = [\"more.toml\"]\n[build]\nrustc-wrapper = \"wrapper\"\n");
+        write(&at("w/.cargo/more.toml"), "[target.wasm32-unknown-unknown]\nlinker = \"tools/linker\"\n");
+        write(&at("w/tools/linker"), "a linker");
+        for package in ["app", "dep", "other", "quiet"] {
+            write(&at(&format!("w/{package}/Cargo.toml")), "[package]\n");
+            write(&at(&format!("w/{package}/src/lib.rs")), "");
+        }
+        symlink("lib.rs", at("w/app/src/linked.rs")).expect("link");
+        write(&at("w/shared/included.txt"), "1");
+        write(&at("w/shared/watched/one.txt"), "1");
+        write(&at("home/.cargo/config.toml"), "");
+
+        let mut fake = Self { program: PathBuf::from(BIN), flags: BTreeMap::new(), variables: BTreeMap::new(), root };
+        for (flag, value) in [("-p", "app"), ("--opt", "z"), ("--name", "app"), ("--chunk-tag", "tag"), ("--split", "")] {
+            fake.flags.insert(flag, value.to_string());
+        }
+        fake.variables.insert("RUSTFLAGS".to_string(), "-Copt-level=3".to_string());
+        fake.targets("target");
+        fake
+    }
+
+    fn program(root: &Path, name: &str, script: &str) {
+        let path = root.join("bin").join(name);
+        write(&path, &format!("#!/bin/sh\n{script}\n"));
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+
+    fn at(&self, path: &str) -> PathBuf {
+        self.root.join(path)
+    }
+
+    fn bundle(&self) -> PathBuf {
+        self.at("w/app/web")
+    }
+
+    /// Makes `w/<folder>` cargo's target folder, with a build of `app` in it.
+    fn targets(&self, folder: &str) {
+        let w = self.at("w").display().to_string();
+        let target = format!("{w}/{folder}");
+        let release = format!("{target}/wasm32-unknown-unknown/release");
+        let id = |p: &str| format!("path+file:///w/{p}#0.1.0");
+        let package = |p: &str| json!({ "id": id(p), "source": null, "manifest_path": format!("{w}/{p}/Cargo.toml") });
+        let metadata = json!({
+            "packages": [package("app"), package("dep"), package("other"), package("quiet")],
+            "workspace_members": [id("app"), id("dep"), id("other"), id("quiet")],
+            "resolve": { "nodes": [
+                { "id": id("app"), "deps": [
+                    { "pkg": id("dep"), "dep_kinds": [{ "kind": null }] },
+                    { "pkg": id("quiet"), "dep_kinds": [{ "kind": null }] },
+                ] },
+                { "id": id("dep"), "deps": [] },
+                { "id": id("quiet"), "deps": [] },
+                { "id": id("other"), "deps": [{ "pkg": id("app"), "dep_kinds": [{ "kind": null }] }] },
+            ] },
+            "workspace_root": w,
+            "target_directory": target,
+            "build_directory": target,
+        });
+        write(&self.at("says/metadata"), &metadata.to_string());
+
+        write(&Path::new(&release).join("app.wasm"), "\0asm\u{1}\0\0\0");
+        write(&Path::new(&release).join("app.d"), &format!("{release}/app.wasm: {w}/app/src/lib.rs {w}/app/../shared/included.txt\n"));
+        write(&Path::new(&release).join("build/app/0/out/app.d"), "app.wasm: app/src/lib.rs\n\n# env-dep:GREETING\n");
+        let script = Path::new(&release).join("build/dep/1");
+        write(&script.join("run/stdout"), "cargo::rerun-if-changed=../shared/watched\ncargo::rerun-if-env-changed=TWEAK\n");
+        // This one tells cargo of nothing it reads.
+        let quiet = Path::new(&release).join("build/quiet/2");
+        write(&quiet.join("run/stdout"), "cargo::rustc-cfg=quiet\n");
+        let messages = [
+            json!({ "reason": "build-script-executed", "package_id": id("dep"), "out_dir": script.join("out") }),
+            json!({ "reason": "build-script-executed", "package_id": id("quiet"), "out_dir": quiet.join("out") }),
+            json!({ "reason": "compiler-artifact", "package_id": id("app"), "target": { "kind": ["cdylib"], "name": "app" }, "filenames": [format!("{release}/app.wasm")] }),
+        ];
+        write(&self.at("says/messages"), &messages.map(|message| format!("{message}\n")).concat());
+    }
+
+    fn run(&self, more: &[&str]) -> Output {
+        let mut cmd = Command::new(&self.program);
+        cmd.args(["build", "--json", "--out", "web"]).args(more);
+        for (flag, value) in &self.flags {
+            cmd.arg(flag).args(Some(value).filter(|v| !v.is_empty()));
+        }
+        cmd.current_dir(self.at("w/app"))
+            .env_clear()
+            .env("PATH", format!("{}:/usr/bin:/bin", self.at("bin").display()))
+            .env("HOME", self.at("home"))
+            .env("ROOT", &self.root)
+            .envs(&self.variables)
+            .output()
+            .expect("run rune-web-build")
+    }
+
+    /// How often cargo has built.
+    fn builds(&self) -> usize {
+        fs::read_to_string(self.at("built")).unwrap_or_default().lines().count()
+    }
+
+    /// Runs a build that has to be one, and returns its key.
+    fn builds_anew(&self, what: &str) -> String {
+        let before = self.builds();
+        let report = report(&self.run(&[]));
+        assert_eq!((&report["reused"], self.builds()), (&json!(false), before + 1), "{what}: {}", report["key"]);
+        report["key"]["digest"].as_str().unwrap_or_else(|| panic!("{what}: no key: {}", report["key"]["why"])).to_string()
+    }
+
+    /// Runs a build that has to answer from the earlier bundle, and returns its report.
+    fn reuses(&self, what: &str) -> Value {
+        let before = self.builds();
+        let report = report(&self.run(&[]));
+        assert_eq!((&report["reused"], self.builds()), (&json!(true), before), "{what}: {}", report["key"]);
+        report
+    }
+}
+
+/// Changes the input `name` of the key and returns how to undo it. A kind of input this doesn't know is a failure, so
+/// that a new one can't come without its case here.
+fn change(fake: &mut Fake, name: &str) -> Box<dyn FnOnce(&mut Fake)> {
+    let root = fake.root.clone();
+    let edit = |path: PathBuf| -> Box<dyn FnOnce(&mut Fake)> {
+        let was = fs::read(&path).expect("read input");
+        assert!(path.starts_with(&root), "{} is not the test's to change", path.display());
+        append(&path, &format!("\n# {name}"));
+        Box::new(move |_| fs::write(path, was).expect("undo"))
+    };
+    let (kind, what) = name.split_once(' ').unwrap_or((name, ""));
+    match (kind, what) {
+        ("file", path) => edit(PathBuf::from(path)),
+        ("link", path) => {
+            let (path, was) = (PathBuf::from(path), fs::read_link(path).expect("link"));
+            fs::remove_file(&path).expect("remove link");
+            symlink("../src/lib.rs", &path).expect("link");
+            Box::new(move |_| {
+                fs::remove_file(&path).expect("remove link");
+                symlink(was, &path).expect("undo");
+            })
+        }
+        ("tree", path) => {
+            let new = Path::new(path).join("new.txt");
+            write(&new, "");
+            Box::new(move |_| fs::remove_file(new).expect("undo"))
+        }
+        ("left-out", package) => {
+            let new = Path::new(package).join("made");
+            write(&new.join("CACHEDIR.TAG"), "");
+            Box::new(move |_| fs::remove_dir_all(new).expect("undo"))
+        }
+        ("place", path) => {
+            // What was there moves, and a link to it takes its place: the same bytes from elsewhere.
+            let (path, moved) = (PathBuf::from(path), PathBuf::from(format!("{path}.moved")));
+            fs::rename(&path, &moved).expect("move");
+            symlink(&moved, &path).expect("link");
+            Box::new(move |_| {
+                fs::remove_file(&path).expect("remove link");
+                fs::rename(&moved, &path).expect("undo");
+            })
+        }
+        ("variable", variable) => {
+            let variable = variable.to_string();
+            let was = fake.variables.insert(variable.clone(), "changed".to_string());
+            Box::new(move |fake| {
+                fake.variables.remove(&variable);
+                fake.variables.extend(was.map(|was| (variable, was)));
+            })
+        }
+        ("flag", flag) => {
+            let was = fake.flags.clone();
+            match flag {
+                "--package" => drop(fake.flags.insert("-p", "app@0.1.0".to_string())),
+                "--bin" => {
+                    fake.flags.insert("--bin", "app".to_string());
+                    let messages = fs::read_to_string(fake.at("says/messages")).expect("messages");
+                    write(&fake.at("says/messages"), &messages.replace("cdylib", "bin"));
+                }
+                "--features" => drop(fake.flags.insert("--features", "one".to_string())),
+                "--no-default-features" => drop(fake.flags.insert("--no-default-features", String::new())),
+                "--profile" => drop(fake.flags.insert("--profile", "small".to_string())),
+                "--opt" => drop(fake.flags.insert("--opt", "s".to_string())),
+                "--name" => drop(fake.flags.insert("--name", "other".to_string())),
+                "--names" => drop(fake.flags.insert("--names", String::new())),
+                "--chunk-tag" => drop(fake.flags.insert("--chunk-tag", "other".to_string())),
+                // The tag goes with it: it needs `--split`.
+                "--split" => fake.flags.retain(|flag, _| !["--split", "--chunk-tag"].contains(flag)),
+                new => panic!("change the new flag {new} here"),
+            }
+            Box::new(|fake| {
+                fake.flags = was;
+                fake.targets("target");
+            })
+        }
+        ("program", program @ ("cargo" | "rustc")) => edit(fake.at("says").join(program)),
+        ("program", "rune-web-build") => {
+            let other = fake.at("other-build-of-this-tool");
+            fs::copy(BIN, &other).expect("copy the tool");
+            append(&other, "\n");
+            fake.program = other;
+            Box::new(|fake| fake.program = PathBuf::from(BIN))
+        }
+        ("program", program) => edit(fake.at("bin").join(program)),
+        ("system", "") => edit(fake.at("says/cc")),
+        ("folder", "of cargo") => {
+            fake.variables.insert("HOME".to_string(), fake.at("moved").display().to_string());
+            copy(&fake.at("home"), &fake.at("moved"));
+            Box::new(|fake| drop(fake.variables.remove("HOME")))
+        }
+        ("folder", "of the build") => {
+            fake.targets("elsewhere");
+            Box::new(|fake| fake.targets("target"))
+        }
+        _ => panic!("change the new kind of input {name:?} here"),
+    }
+}
+
+/// The property: whichever input of the key is changed, the key is a new one, and cargo builds. The list of inputs is
+/// the one a build recorded, so none can be left out here.
+#[test]
+fn whichever_input_changes_the_key_is_new_and_undone_it_is_the_old_one() {
+    let mut fake = Fake::new("property");
+    let first = fake.builds_anew("the first build");
+    let names = inputs(&fake.bundle());
+    let w = fake.at("w").display().to_string();
+    for file in [
+        "Cargo.lock",
+        "Cargo.toml",
+        "rust-toolchain.toml",
+        ".cargo/config.toml",
+        ".cargo/more.toml",
+        "tools/linker",
+        "app/Cargo.toml",
+        "app/src/lib.rs",
+        "dep/src/lib.rs",
+        "other/Cargo.toml",
+        "shared/included.txt",
+    ] {
+        assert!(names.contains(&format!("file {w}/{file}")), "{file} is not in the key: {names:#?}");
+    }
+    for name in ["variable GREETING", "variable TWEAK", "variable RUSTFLAGS", "program rune", "program wasm-opt", "program wasm-bindgen"] {
+        assert!(names.contains(name), "{name} is not in the key: {names:#?}");
+    }
+    for name in [
+        format!("file {}", fake.at("bin/wrapper").display()),
+        format!("tree {w}/shared/watched"),
+        format!("left-out {w}/quiet"),
+        format!("link {w}/app/src/linked.rs"),
+    ] {
+        assert!(names.contains(&name), "{name} is not in the key: {names:#?}");
+    }
+
+    let mut seen = BTreeSet::from([first.clone()]);
+    // This repository's own, which cargo reads too: the scratch folder is under it. They are not the test's to change.
+    let repository = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let not_ours = [".cargo/config.toml", "rust-toolchain.toml", "Cargo.toml"].map(|f| format!("file {}", repository.join(f).display()));
+    for name in names.iter().filter(|name| !not_ours.contains(name)) {
+        let undo = change(&mut fake, name);
+        assert!(seen.insert(fake.builds_anew(name)), "{name} was changed and the key is an old one");
+        undo(&mut fake);
+    }
+    assert_eq!(fake.builds_anew("everything undone"), first);
+    fake.reuses("nothing changed");
+}
+
+/// The inputs that are not there yet have no name in the key; when they come, it is a new one too.
+#[test]
+fn a_file_that_comes_goes_or_moves_gives_a_new_key() {
+    let mut fake = Fake::new("comes-and-goes");
+    let mut seen = BTreeSet::from([fake.builds_anew("the first build")]);
+    let w = fake.at("w");
+    for new in ["app/src/new.rs", "app/.hidden", "dep/build.rs", "app/.cargo/config.toml", "app/rust-toolchain", ".cargo/config"] {
+        write(&w.join(new), "");
+        assert!(seen.insert(fake.builds_anew(new)), "{new} came and the key is an old one");
+    }
+    fs::rename(w.join("app/src/new.rs"), w.join("app/src/moved.rs")).expect("rename");
+    assert!(seen.insert(fake.builds_anew("a renamed file")));
+    fs::remove_file(w.join("app/src/moved.rs")).expect("remove");
+    assert!(seen.insert(fake.builds_anew("a removed file")));
+    fake.variables.insert("CARGO_PROFILE_RELEASE_LTO".to_string(), "fat".to_string());
+    assert!(seen.insert(fake.builds_anew("a new variable")));
+}
+
+/// Points the link `path` at `to`.
+fn relink(path: &Path, to: &str) {
+    let _ = fs::remove_file(path);
+    symlink(to, path).expect("link");
+}
+
+#[test]
+fn what_is_behind_a_link_to_a_folder_is_in_the_key() {
+    let fake = Fake::new("linked-folder");
+    let w = fake.at("w");
+    write(&w.join("proto/deep/a.txt"), "1");
+    write(&w.join("other-proto/deep/a.txt"), "1");
+    relink(&w.join("app/proto"), "../chain");
+    relink(&w.join("app/proto-again"), "../proto");
+    relink(&w.join("chain"), "proto");
+    // Round in circles, and to cargo's output, which each build changes.
+    relink(&w.join("proto/deep/up"), "..");
+    relink(&w.join("app/src/self"), ".");
+    relink(&w.join("app/made"), "../target/wasm32-unknown-unknown/release");
+    write(&fake.at("says/build"), "echo x >> \"$ROOT/w/target/wasm32-unknown-unknown/release/log\"");
+    fake.builds_anew("the first build");
+    fake.reuses("nothing changed");
+    append(&w.join("proto/deep/a.txt"), "2");
+    fake.builds_anew("a file behind a link");
+    fake.reuses("a file behind a link");
+    relink(&w.join("chain"), "other-proto");
+    fake.builds_anew("the second link of a chain");
+    append(&w.join("other-proto/deep/a.txt"), "2");
+    fake.builds_anew("a file behind the new end");
+    fake.reuses("a file behind the new end");
+}
+
+#[test]
+fn a_link_outside_the_packages_that_leads_elsewhere_gives_a_new_key() {
+    let fake = Fake::new("moved-link");
+    let release = fake.at("w/target/wasm32-unknown-unknown/release");
+    let shared = fake.at("w/shared");
+    for version in ["v1", "v2"] {
+        write(&shared.join(version).join("text.txt"), version);
+        write(&shared.join(format!("{version}.txt")), version);
+    }
+    relink(&shared.join("cur.txt"), "v1.txt");
+    relink(&shared.join("now"), "v1");
+    let note = format!("{}: app/src/lib.rs app/src/../../shared/cur.txt\n", release.join("app.wasm").display());
+    write(&release.join("app.d"), &note);
+    write(&release.join("build/dep/1/run/stdout"), "cargo::rerun-if-changed=../shared/now\n");
+    fake.builds_anew("the first build");
+    fake.reuses("nothing changed");
+    for link in ["cur.txt", "now"] {
+        relink(&shared.join(link), if link == "now" { "v2" } else { "v2.txt" });
+        fake.builds_anew(link);
+        fake.reuses(link);
+    }
+}
+
+/// `app/src/../data.txt` is `common/data.txt` when `app/src` is a link, though there is an `app/data.txt` too.
+#[test]
+fn a_step_back_out_of_a_linked_folder_is_the_file_that_was_read() {
+    let fake = Fake::new("linked-step-back");
+    let w = fake.at("w");
+    write(&w.join("common/src/lib.rs"), "");
+    write(&w.join("common/data.txt"), "1");
+    write(&w.join("app/data.txt"), "1");
+    fs::remove_dir_all(w.join("app/src")).expect("remove folder");
+    relink(&w.join("app/src"), "../common/src");
+    let release = w.join("target/wasm32-unknown-unknown/release");
+    let note = format!("{}: app/src/lib.rs app/src/../data.txt\n", release.join("app.wasm").display());
+    write(&release.join("app.d"), &note);
+    fake.builds_anew("the first build");
+    fake.reuses("nothing changed");
+    append(&w.join("common/data.txt"), "2");
+    fake.builds_anew("the file that was read");
+    fake.reuses("the file that was read");
+}
+
+#[test]
+fn a_file_behind_a_link_in_the_output_of_a_build_script_is_in_the_key() {
+    let fake = Fake::new("linked-output");
+    let w = fake.at("w");
+    let release = w.join("target/wasm32-unknown-unknown/release");
+    let out = release.join("build/dep/1/out");
+    write(&w.join("assets/x.txt"), "1");
+    write(&out.join("made.rs"), "");
+    relink(&out.join("assets"), w.join("assets").to_str().expect("UTF-8"));
+    // What a script really makes is new after each build, and no input.
+    write(&fake.at("says/build"), "echo x >> \"$ROOT/w/target/wasm32-unknown-unknown/release/build/dep/1/out/made.rs\"");
+    let (module, out) = (release.join("app.wasm"), out.display());
+    write(&release.join("app.d"), &format!("{}: app/src/lib.rs {out}/made.rs {out}/assets/x.txt\n", module.display()));
+    fake.builds_anew("the first build");
+    fake.reuses("nothing changed");
+    append(&w.join("assets/x.txt"), "2");
+    fake.builds_anew("the file behind the link");
+    fake.reuses("the file behind the link");
+}
+
+/// Cargo looks at everything in a folder that a build script watches, also at what is no input in a package's folder.
+#[test]
+fn everything_in_a_folder_that_a_build_script_watches_is_in_the_key() {
+    let fake = Fake::new("watched");
+    let watched = fake.at("w/shared/watched");
+    let marker = "rune-web-build 0.1.0\n";
+    for (file, text) in [("gen/CACHEDIR.TAG", ""), (".git/HEAD", ""), ("package/Cargo.toml", ""), ("bundle/.rune-web-build", marker)] {
+        write(&watched.join(file), text);
+        write(&watched.join(file).with_file_name("x.txt"), "1");
+    }
+    fake.builds_anew("the first build");
+    fake.reuses("nothing changed");
+    for folder in ["gen", ".git", "package", "bundle"] {
+        append(&watched.join(folder).join("x.txt"), "2");
+        fake.builds_anew(folder);
+        fake.reuses(folder);
+    }
+}
+
+#[test]
+fn an_empty_folder_in_a_folder_that_a_build_script_watches_is_in_the_key() {
+    let fake = Fake::new("watched-empty");
+    let watched = fake.at("w/shared/watched");
+    fake.builds_anew("the first build");
+    fake.reuses("nothing changed");
+    fs::create_dir_all(watched.join("new/deep")).expect("make folder");
+    fake.builds_anew("folders came");
+    fake.reuses("folders came");
+    fs::rename(watched.join("new/deep"), watched.join("new/other")).expect("rename");
+    fake.builds_anew("one has another name");
+    fake.reuses("one has another name");
+    fs::remove_dir(watched.join("new/other")).expect("remove folder");
+    fake.builds_anew("one went");
+    fake.reuses("one went");
+}
+
+/// What this build and cargo write in a watched folder is no input: else such a build would never be reused.
+#[test]
+fn the_output_of_the_build_in_a_folder_that_a_build_script_watches_is_not_in_the_key() {
+    let fake = Fake::new("watched-output");
+    write(&fake.at("w/target/wasm32-unknown-unknown/release/build/dep/1/run/stdout"), "cargo::rerun-if-changed=..\n");
+    write(&fake.at("says/build"), "echo x >> \"$ROOT/w/target/log\"");
+    fake.builds_anew("the first build");
+    fake.reuses("nothing changed");
+    append(&fake.at("w/other/src/lib.rs"), "// 2");
+    fake.builds_anew("a file beside the output");
+    fake.reuses("a file beside the output");
+}
+
+/// The build script may have listed the folder before the change, and the key would have what came after it.
+#[test]
+fn a_watched_folder_that_changes_during_the_build_is_not_reused() {
+    let fake = Fake::new("watched-meanwhile");
+    write(&fake.at("says/build"), "/bin/mkdir \"$ROOT/w/shared/watched/new\"");
+    let report = report(&fake.run(&[]));
+    let why = report["key"]["why"].as_str().expect("why");
+    assert!(report["key"]["digest"].is_null() && why.contains("was changed during the build"), "{why}");
+}
+
+/// The same where a link in the watched folder leads: no file that is left is new, only the folder itself.
+#[test]
+fn a_folder_behind_a_link_in_a_watched_one_that_changes_during_the_build_is_not_reused() {
+    let fake = Fake::new("watched-link-meanwhile");
+    let shared = fake.at("w/shared");
+    write(&shared.join("more/a.txt"), "1");
+    write(&shared.join("more/b.txt"), "1");
+    relink(&shared.join("watched/more"), "../more");
+    fake.builds_anew("the first build");
+    fake.reuses("nothing changed");
+    append(&shared.join("more/b.txt"), "2");
+    write(&fake.at("says/build"), "/bin/rm \"$ROOT/w/shared/more/a.txt\"");
+    let report = report(&fake.run(&[]));
+    let why = report["key"]["why"].as_str().expect("why");
+    assert!(report["key"]["digest"].is_null() && why.contains("shared/more was changed during the build"), "{why}");
+}
+
+/// Cargo looks at the whole folder of a package whose build script names nothing, also at what other builds made there.
+#[test]
+fn what_a_build_made_in_a_package_is_in_the_key_only_if_its_build_script_names_nothing() {
+    let fake = Fake::new("left-out");
+    let w = fake.at("w");
+    let marker = "rune-web-build 0.1.0\n";
+    let hold = [("gen/CACHEDIR.TAG", ""), ("deep/bundle/.rune-web-build", marker), (".git/HEAD", ""), ("package/Cargo.toml", "")];
+    for package in ["quiet", "dep"] {
+        for (file, text) in hold {
+            write(&w.join(package).join(file), text);
+            write(&w.join(package).join(file).with_file_name("x.txt"), "1");
+        }
+    }
+    write(&w.join("cache/CACHEDIR.TAG"), "");
+    write(&w.join("cache/x.txt"), "1");
+    relink(&w.join("quiet/linked"), "../cache");
+    fake.builds_anew("the first build");
+    fake.reuses("nothing changed");
+    for file in ["quiet/gen/x.txt", "quiet/deep/bundle/x.txt", "cache/x.txt"] {
+        append(&w.join(file), "2");
+        fake.builds_anew(file);
+        fake.reuses(file);
+    }
+    write(&w.join("quiet/new/CACHEDIR.TAG"), "");
+    fake.builds_anew("such a folder came");
+    fake.reuses("such a folder came");
+    for file in ["quiet/.git/x.txt", "quiet/package/x.txt", "dep/gen/x.txt", "dep/deep/bundle/x.txt"] {
+        append(&w.join(file), "2");
+        fake.reuses(file);
+    }
+}
+
+#[test]
+fn what_a_build_made_in_a_package_and_changes_during_the_build_is_not_reused() {
+    let fake = Fake::new("left-out-meanwhile");
+    for (meanwhile, why) in [
+        ("/bin/rm \"$ROOT/w/quiet/gen/x.txt\"", "gen was changed during the build"),
+        ("echo 2 > \"$ROOT/w/quiet/gen/CACHEDIR.TAG\"", "was written during the build"),
+        ("/bin/rm -r \"$ROOT/w/quiet/gen\"", "came or went during the build"),
+    ] {
+        write(&fake.at("w/quiet/gen/CACHEDIR.TAG"), "");
+        write(&fake.at("w/quiet/gen/x.txt"), "1");
+        write(&fake.at("says/build"), meanwhile);
+        let report = report(&fake.run(&[]));
+        assert!(report["key"]["digest"].is_null(), "{meanwhile}");
+        assert!(report["key"]["why"].as_str().is_some_and(|w| w.contains(why)), "{meanwhile}: {}", report["key"]);
+    }
+}
+
+#[test]
+fn a_manifest_that_a_package_inherits_from_is_in_the_key() {
+    let fake = Fake::new("inherits");
+    write(&fake.at("w/apart/Cargo.toml"), "[workspace]\n");
+    write(&fake.at("w/dep/Cargo.toml"), "[package]\nworkspace = \"../apart\"\nedition.workspace = true\n");
+    fake.builds_anew("the first build");
+    fake.reuses("nothing changed");
+    append(&fake.at("w/apart/Cargo.toml"), "package.edition = \"2024\"\n");
+    fake.builds_anew("the workspace that a package names");
+    write(&fake.at("Cargo.toml"), "[workspace]\n");
+    fake.builds_anew("a workspace above");
+    fake.reuses("a workspace above");
+}
+
+#[test]
+fn an_unchanged_build_answers_from_the_earlier_bundle_and_says_so() {
+    let mut fake = Fake::new("unchanged");
+    let built = report(&fake.run(&[]));
+    let module = fs::metadata(fake.bundle().join("app_bg.wasm")).expect("module").modified().expect("time");
+
+    // None of this is read by a build of `app`.
+    append(&fake.at("w/other/src/lib.rs"), "// changed");
+    write(&fake.at("w/app/target/CACHEDIR.TAG"), "");
+    write(&fake.at("w/app/target/made"), "");
+    write(&fake.at("w/app/.git/index"), "");
+    write(&fake.at("w/app/nested/Cargo.toml"), "");
+    let lib = fake.at("w/app/src/lib.rs");
+    fs::write(&lib, fs::read(&lib).expect("read")).expect("the same again");
+    for variable in ["CARGO_TERM_COLOR", "CARGO_REGISTRY_TOKEN", "CARGO_BUILD_JOBS", "GITHUB_RUN_ID"] {
+        fake.variables.insert(variable.to_string(), "1".to_string());
+    }
+
+    let reused = fake.reuses("only what is not read changed");
+    assert_eq!(reused["key"]["digest"], built["key"]["digest"]);
+    assert_eq!(reused["steps"], json!([]), "no step ran");
+    for same in ["wasm_bindgen", "module_bytes_before_wasm_opt", "module_bytes_after_wasm_opt"] {
+        assert_eq!(reused[same], built[same], "{same}");
+    }
+    let sizes = |report: &Value| -> Vec<Value> {
+        let files = report["files"].as_array().expect("files").iter();
+        files.map(|f| json!([f["path"], f["raw_bytes"], f["gzip_bytes"], f["brotli_bytes"]])).collect()
+    };
+    assert_eq!(sizes(&reused), sizes(&built));
+    assert_eq!(fs::metadata(fake.bundle().join("app_bg.wasm")).expect("module").modified().expect("time"), module, "left as it is");
+    assert!(!fake.at("w/app/web.partial").exists(), "nothing is left beside the bundle");
+    assert!(!fs::read_to_string(fake.bundle().join(RECORD)).expect("record").contains("TOKEN"), "a token's variable is not read");
+
+    fake.flags.insert("--out", "web".to_string());
+    let text = Command::new(BIN)
+        .args(["build", "-p", "app", "--opt", "z", "--name", "app", "--chunk-tag", "tag", "--split", "--out", "web"])
+        .current_dir(fake.at("w/app"))
+        .env_clear()
+        .env("PATH", format!("{}:/usr/bin:/bin", fake.at("bin").display()))
+        .env("HOME", fake.at("home"))
+        .env("ROOT", &fake.root)
+        .envs(&fake.variables)
+        .output()
+        .expect("run rune-web-build");
+    let text = String::from_utf8_lossy(&text.stdout).into_owned();
+    assert!(text.starts_with("reused the earlier bundle of app (release) in web: nothing the build reads has changed\n"), "{text}");
+}
+
+#[test]
+fn a_bundle_that_is_not_as_it_was_built_is_not_the_answer() {
+    let fake = Fake::new("tampered");
+    fake.builds_anew("the first build");
+    let web = fake.bundle();
+    let hurt: [(&str, &dyn Fn()); 5] = [
+        ("a changed file", &|| append(&web.join("app_bg.wasm"), "x")),
+        ("a missing copy", &|| fs::remove_file(web.join("app.js.br")).expect("remove")),
+        ("a file too many", &|| write(&web.join("mine.js"), "")),
+        ("a broken record", &|| write(&web.join(RECORD), "{")),
+        ("no record", &|| fs::remove_file(web.join(RECORD)).expect("remove")),
+    ];
+    for (what, hurt) in hurt {
+        hurt();
+        fake.builds_anew(what);
+        fake.reuses(what);
+    }
+}
+
+/// How a build is spoiled: what is done, how, and what the report says of it.
+type Case<'a> = (&'a str, &'a dyn Fn(&Fake), &'a str);
+
+/// Whatever can't be told is never reused, and the report says why.
+#[test]
+fn a_build_that_cannot_be_judged_is_never_reused() {
+    let mut fake = Fake::new("unknown");
+    let stdout = fake.at("w/target/wasm32-unknown-unknown/release/build/dep/1/run/stdout");
+    let note = fake.at("w/target/wasm32-unknown-unknown/release/app.d");
+    let cases: [Case; 6] = [
+        ("a script that runs every time", &|_| write(&stdout, "cargo::rerun-if-changed=never-there\n"), "never-there, which is not there"),
+        ("no note of what was read", &|_| fs::remove_file(&note).expect("remove"), "left no note"),
+        ("a source changed meanwhile", &|f| write(&f.at("says/build"), "echo x >> \"$ROOT/w/app/src/lib.rs\""), "changed during the build"),
+        (
+            "another file changed meanwhile",
+            &|f| write(&f.at("says/build"), "echo x >> \"$ROOT/w/shared/included.txt\""),
+            "written during the build",
+        ),
+        ("a toolchain without a version", &|f| write(&f.at("says/rustc"), "rustc 1.101.0-dev\nhost: here\n"), "built from source"),
+        ("no metadata", &|f| write(&f.at("says/metadata"), ""), "no JSON"),
+    ];
+    for (what, break_it, why) in cases {
+        break_it(&fake);
+        for _ in 0..2 {
+            let before = fake.builds();
+            let report = report(&fake.run(&[]));
+            assert_eq!((&report["reused"], &report["key"]["digest"]), (&json!(false), &Value::Null), "{what}");
+            assert!(report["key"]["why"].as_str().is_some_and(|w| w.contains(why)), "{what}: {}", report["key"]);
+            assert_eq!(fake.builds(), before + 1, "{what}");
+            assert!(!fake.bundle().join(RECORD).exists(), "{what}");
+        }
+        write(&fake.at("says/build"), "");
+        write(&fake.at("says/rustc"), "rustc 1.100.1\nhost: here\n");
+        fake.targets("target");
+    }
+    fake.variables.clear();
+    fake.builds_anew("everything known again");
+    fake.reuses("everything known again");
+}
+
+/// The module can have what was there for a while, though each hash is the same before and after the build.
+#[test]
+fn what_changes_during_the_build_and_is_changed_back_is_not_reused() {
+    let fake = Fake::new("changed-back");
+    let shared = fake.at("w/shared");
+    write(&shared.join("v1/text.txt"), "1");
+    write(&shared.join("v2/text.txt"), "2");
+    relink(&shared.join("now"), "v1");
+    let release = fake.at("w/target/wasm32-unknown-unknown/release");
+    let note = format!("{}: app/src/lib.rs app/src/../../shared/now/text.txt\n", release.join("app.wasm").display());
+    write(&release.join("app.d"), &note);
+    fake.builds_anew("the first build");
+    fake.reuses("nothing changed");
+
+    let edit = |file: &str| format!("was=$(cat \"$ROOT/{file}\"); echo x >> \"$ROOT/{file}\"; printf '%s\\n' \"$was\" > \"$ROOT/{file}\"");
+    let lead = |link: &str, to: &str, back: &str| format!("ln -sfn {to} \"$ROOT/{link}\"; ln -sfn {back} \"$ROOT/{link}\"");
+    write(&fake.at("w/app/src/lib.rs"), "// 1\n");
+    for (what, meanwhile, why) in [
+        ("a source", edit("w/app/src/lib.rs"), "app/src/lib.rs was written during the build"),
+        ("a config file", edit("w/.cargo/config.toml"), "config.toml was written during the build"),
+        ("a program", edit("bin/wasm-bindgen"), "wasm-bindgen was written during the build"),
+        ("a link in a package", lead("w/app/src/linked.rs", "../Cargo.toml", "lib.rs"), "linked.rs was made during the build"),
+        ("a link on the way to a file", lead("w/shared/now", "v2", "v1"), "shared/now was made during the build"),
+    ] {
+        write(&fake.at("says/build"), &meanwhile);
+        // The first of these runs has a new source; in the others nothing but the record is missing.
+        let report = report(&fake.run(&[]));
+        assert_eq!((&report["reused"], &report["key"]["digest"]), (&json!(false), &Value::Null), "{what}: {}", report["key"]);
+        assert!(report["key"]["why"].as_str().is_some_and(|w| w.contains(why)), "{what}: {}", report["key"]);
+    }
+    write(&fake.at("says/build"), "");
+    fake.builds_anew("nothing changes meanwhile");
+    fake.reuses("nothing changes meanwhile");
+}
+
+#[test]
+fn a_reused_bundle_is_held_against_the_budget_of_this_run() {
+    let fake = Fake::new("budget");
+    fake.builds_anew("the first build");
+    let budget = |raw: u64| {
+        let limit = json!({ "files": [{ "path": "app_bg.wasm", "raw_bytes": raw, "gzip_bytes": 1000, "brotli_bytes": 1000 }] });
+        write(&fake.at("budget.json"), &limit.to_string());
+        fake.run(&["--budget", "../../budget.json"])
+    };
+    let within = report(&budget(1000));
+    assert_eq!((&within["reused"], &within["budget"]["files_checked"]), (&json!(true), &json!(1)));
+    let over = budget(1);
+    assert_eq!(over.status.code(), Some(16), "{}", String::from_utf8_lossy(&over.stderr));
+    assert_eq!(fake.builds(), 1, "the sizes are known without a build");
+    assert!(!fake.bundle().exists() && !fake.at("w/app/web.partial").exists(), "over the budget there is no bundle");
+}
+
+// With the real programs.
+
+/// What `strace` saw: each file that was opened or run, and is still there.
+#[cfg(target_os = "linux")]
+fn opened(trace: &str) -> BTreeSet<PathBuf> {
+    let mut files = BTreeSet::new();
+    for line in trace.lines() {
+        // With `-y`: `openat(AT_FDCWD</w>, "a", O_RDONLY) = 3</w/a>`. A call that another process interrupts ends on a line
+        // of its own, `<... openat resumed>) = 3</w/a>`. A program is in the first line's quotes.
+        let path = if line.contains("execve(") {
+            line.split('"').nth(1)
+        } else {
+            line.rsplit_once(" = ").and_then(|(_, fd)| fd.split_once('<')?.1.trim_end().strip_suffix('>'))
+        };
+        files.extend(path.and_then(|p| fs::canonicalize(p).ok()).filter(|p| p.is_file()));
+    }
+    files
+}
+
+/// The files of `opened` that nothing in the key stands for. `made` are the folders that were empty before the build.
+#[cfg(target_os = "linux")]
+fn not_covered(opened: &BTreeSet<PathBuf>, inputs: &BTreeSet<String>, made: &[PathBuf], lock: &str) -> Vec<PathBuf> {
+    let real = |path: PathBuf| fs::canonicalize(&path).unwrap_or(path);
+    let home = |variable: &str, folder: &str| {
+        real(std::env::var_os(variable).map_or_else(|| PathBuf::from(std::env::var_os("HOME").expect("HOME")).join(folder), PathBuf::from))
+    };
+    let (cargo, rustup) = (home("CARGO_HOME", ".cargo"), home("RUSTUP_HOME", ".rustup"));
+    let sysroot = Command::new("rustc").args(["--print", "sysroot"]).output().expect("rustc").stdout;
+    let sysroot = real(PathBuf::from(String::from_utf8(sysroot).expect("UTF-8").trim()));
+    let program = |name: &str| {
+        let path = std::env::split_paths(&std::env::var_os("PATH").expect("PATH")).map(|d| d.join(name)).find(|p| p.is_file());
+        inputs.contains(&format!("program {name}")).then(|| real(path.expect("on PATH")))
+    };
+    let programs: Vec<PathBuf> = ["cargo", "rustc", "wasm-bindgen", "wasm-opt"].into_iter().filter_map(program).collect();
+    // `name-1.2.3`, the folder of a crate that the lockfile pins by checksum.
+    let locked: BTreeSet<String> = lock
+        .split("[[package]]")
+        .filter(|p| p.contains("checksum = "))
+        .map(|p| {
+            let value = |key: &str| p.lines().find_map(|l| l.strip_prefix(key)).expect("in every package").trim_matches('"').to_string();
+            format!("{}-{}", value("name = "), value("version = "))
+        })
+        .collect();
+    let repository_git = Path::new(env!("CARGO_MANIFEST_DIR")).join(".git");
+    let git_settings = [".gitconfig", ".config/git/config", ".config/git/ignore"].map(|f| real(home("HOME", "").join(f)));
+    let covered = |file: &Path| {
+        let under = |dir: &Path| file.starts_with(dir);
+        if inputs.contains(&format!("file {}", file.display())) || made.iter().any(|d| under(d)) {
+            return true;
+        }
+        if file.ancestors().any(|d| inputs.contains(&format!("tree {}", d.display()))) {
+            return true;
+        }
+        // For a package with a build script, cargo asks git which files are the package's, only to tell whether the script
+        // has to run again. All of the package's folder is in the key, whatever git says.
+        if under(&repository_git) || git_settings.contains(&file.to_path_buf()) {
+            return true;
+        }
+        // The versions cargo and rustc say stand for the toolchain and for rustup, which picks it.
+        if programs.iter().any(|p| p == file) || file == Path::new(BIN) || under(&sysroot) || under(&rustup) {
+            return true;
+        }
+        if let Ok(of_cargo) = file.strip_prefix(&cargo) {
+            let mut parts = of_cargo.components().map(|c| c.as_os_str().to_string_lossy());
+            return match (parts.next().as_deref(), parts.next().as_deref()) {
+                // Its downloads: `registry/src/<index>/<name-version>/...` is what gets compiled.
+                (Some("registry"), Some("src")) => parts.nth(1).is_some_and(|name| locked.contains(&*name)),
+                // The index, the archives, and cargo's own notes on when each was last used.
+                (Some("registry"), _) => true,
+                (Some(name), None) => name.starts_with(".package-cache") || name.starts_with(".global-cache"),
+                _ => false,
+            };
+        }
+        // The system's release and its compiler's version stand for these.
+        let system = ["/usr", "/lib", "/lib64", "/bin", "/etc", "/proc", "/sys", "/dev"];
+        inputs.contains("system") && system.iter().any(|d| under(Path::new(d)))
+    };
+    opened.iter().filter(|f| !covered(f)).cloned().collect()
+}
+
+/// The audit: a real build under `strace`, from nothing, and every file it opened is in its key. It fails, not
+/// skips, where `strace`, `wasm-bindgen` or `wasm-opt` is missing: CI installs them.
+#[cfg(target_os = "linux")]
+#[test]
+fn every_file_a_real_build_opens_is_in_the_key() {
+    let root = scratch("audit");
+    let w = root.join("w");
+    copy(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/reach"), &w);
+    // What `libgpu`'s build script reads through a link to a folder.
+    symlink("../../shared/linked", w.join("outside/libgpu/linked")).expect("link");
+    let made = ["target", "bundle", "tmp"].map(|d| root.join(d));
+    fs::create_dir(&made[2]).expect("make tmp");
+    let fetched = Command::new("cargo").args(["fetch", "--locked"]).current_dir(&w).output().expect("run cargo fetch");
+    assert!(fetched.status.success(), "{}", String::from_utf8_lossy(&fetched.stderr));
+    let trace = root.join("trace");
+    let run = |strace: bool| {
+        let mut cmd = Command::new(if strace { "strace" } else { BIN });
+        if strace {
+            cmd.args(["-f", "-y", "-qq", "-s", "4096", "-e", "trace=open,openat,openat2,execve", "-e", "signal=none", "-o"])
+                .arg(&trace)
+                .arg(BIN);
+        }
+        cmd.args(["build", "-p", "app", "--features", "gpu", "--opt", "z", "--json", "--out"])
+            .arg(&made[1])
+            .current_dir(&w)
+            .env("CARGO_TARGET_DIR", &made[0])
+            .env("TMPDIR", &made[2])
+            // What it needs is there, so it reads no certificates and no index.
+            .env("CARGO_NET_OFFLINE", "true");
+        for certificates in ["CARGO_HTTP_CAINFO", "SSL_CERT_FILE", "SSL_CERT_DIR"] {
+            cmd.env_remove(certificates);
+        }
+        report(&cmd.output().expect("run rune-web-build (under strace)"))
+    };
+
+    let built = run(true);
+    assert!(built["key"]["digest"].is_string(), "{}", built["key"]);
+    let opened = opened(&fs::read_to_string(&trace).expect("trace"));
+    let (names, lock) = (inputs(&made[1]), fs::read_to_string(w.join("Cargo.lock")).expect("lock"));
+    assert_eq!(not_covered(&opened, &names, &made, &lock), Vec::<PathBuf>::new(), "opened by the build and not in its key");
+
+    // That the audit can find something: without its name in the key, each of these is reported.
+    for file in [
+        "Cargo.lock",
+        ".cargo/config.toml",
+        "app/src/lib.rs",
+        "app/src/words.txt",
+        "dep/build.rs",
+        "shared/included.txt",
+        "shared/listed.txt",
+        "shared/linked/deep.txt",
+        "outside/Cargo.toml",
+        "outside/libgpu/Cargo.toml",
+        "outside/libgpu/data.txt",
+    ] {
+        let file = w.join(file);
+        let mut without = names.clone();
+        assert!(without.remove(&format!("file {}", file.display())), "{} is not in the key", file.display());
+        assert_eq!(not_covered(&opened, &without, &made, &lock), [file]);
+    }
+    assert!(names.contains(&format!("tree {}", w.join("shared/watched").display())));
+
+    // The same with real notes of cargo's: nothing changed, then what `app` doesn't read, then what it does.
+    assert_eq!(run(false)["reused"], true);
+    append(&w.join("other/src/lib.rs"), "// changed\n");
+    let reused = run(false);
+    assert_eq!((&reused["reused"], &reused["key"]["digest"]), (&json!(true), &built["key"]["digest"]));
+    append(&w.join("shared/watched/one.txt"), "changed");
+    let rebuilt = run(false);
+    assert_eq!(rebuilt["reused"], false);
+    assert!(rebuilt["key"]["why"].as_str().is_some_and(|why| why.contains("shared/watched")), "{}", rebuilt["key"]);
+}

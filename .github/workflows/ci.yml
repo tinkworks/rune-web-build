@@ -99,6 +99,11 @@ jobs:
           tar -xzf "$archive" -C "$RUNNER_TEMP" binaryen-version_126/bin/wasm-opt
           echo "$RUNNER_TEMP/binaryen-version_126/bin" >>"$GITHUB_PATH"
           "$RUNNER_TEMP/binaryen-version_126/bin/wasm-opt" --version
+      # For the test that lists the files a build opens.
+      - name: Install strace
+        run: |
+          command -v strace || { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends strace; }
+          strace --version | head -n 1
       # The release and SHA-256 src/tools.rs accepts (repo-rules compares them), for the boot check's tests.
       - name: Install the headless browser
         env:
