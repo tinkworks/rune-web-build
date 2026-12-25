@@ -1,5 +1,6 @@
 //! Builds a Rune app for the browser, checks its size against a budget, and checks that it starts.
 
+mod budget;
 mod build;
 mod bundle;
 mod compress;
@@ -73,6 +74,9 @@ struct BuildArgs {
     /// Keep the function names in the module (wasm-bindgen's name section; wasm-opt's `-g`)
     #[arg(long)]
     names: bool,
+    /// Fail if a file of the bundle is larger than this JSON file allows (see the README). Over it leaves no bundle
+    #[arg(long, value_name = "FILE")]
+    budget: Option<PathBuf>,
     /// Print the report as JSON
     #[arg(long)]
     json: bool,
@@ -114,6 +118,8 @@ fn build(args: &BuildArgs) -> Result<Report, Failure> {
 
 /// Everything between taking the folder and making it the bundle.
 fn build_in(args: &BuildArgs, staging: &bundle::Staging) -> Result<Report, Failure> {
+    // Before cargo, so that a budget that can't be used doesn't cost a build.
+    let budget = args.budget.as_deref().map(budget::Budget::read).transpose()?;
     let lock_path = build::lockfile()?;
     let lock =
         fs::read_to_string(&lock_path).map_err(|e| Failure::new(Code::NoInput, format!("cannot read {}: {e}", lock_path.display())))?;
@@ -191,6 +197,7 @@ fn build_in(args: &BuildArgs, staging: &bundle::Staging) -> Result<Report, Failu
     if !files.iter().any(|f| f.path == Path::new(&module_name)) {
         return Err(Failure::new(Code::BindgenFailed, format!("{module_name} is not among the compressed files of the bundle")));
     }
+    let budget = budget.map(|b| b.check(&files)).transpose()?;
     Ok(Report {
         package: args.package.clone(),
         profile: args.profile.clone(),
@@ -200,6 +207,7 @@ fn build_in(args: &BuildArgs, staging: &bundle::Staging) -> Result<Report, Failu
         module_before_opt,
         module_after_opt,
         files,
+        budget,
     })
 }
 

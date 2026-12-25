@@ -43,7 +43,7 @@ gh workflow run ci.yml -f job=rust -f ref=<full sha> -f test='test(=name)'
   `src/lockfile.rs`: the `wasm-bindgen` version in `Cargo.lock`. `src/failure.rs`: the exit codes (the README's table).
 - `src/bundle.rs`: the output folder, written to `<out>.partial` and renamed, under a lock on a file in that folder; its header is the rule for
   which paths the tool may touch, and what it can't rule out when somebody swaps a folder during a build. `src/compress.rs`: gzip and Brotli, in parallel.
-  `src/report.rs`: the text and JSON report.
+  `src/budget.rs`: the size budget. `src/report.rs`: the text and JSON report.
 - `tests/fixtures/hello`: the crate `tests/cli.rs` really builds for wasm; CI installs `wasm-bindgen` (its version is in the
   fixture's lockfile and `ci.yml`) and `wasm-opt` (release and SHA-256 in `ci.yml`) for it; `node`, which the runner has, judges whether the optimized
   module is valid. Without them two tests fail.
@@ -56,7 +56,7 @@ From tinkworks/mek#463, in this order:
 
 1. Done: `build` compiles for `wasm32-unknown-unknown` and runs the `wasm-bindgen` version in the lockfile.
 2. Done: optional `wasm-opt` (release 126), then gzip and brotli side by side, each step's time in the report.
-3. The size budget: a checked-in file with raw and compressed bytes. Over it fails and names the growth.
+3. Done: `--budget`, a checked-in file with raw and compressed bytes. Over it fails and names the growth.
 4. The boot check: a pinned headless browser, and a failure on a panic or no first frame within a time limit.
 5. A key over everything the build reads, so an unchanged build answers from the earlier bundle. A property test changes
    each input and expects a new key; a recorded build lists the files that were really opened.
