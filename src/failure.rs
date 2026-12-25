@@ -38,6 +38,12 @@ pub(crate) enum Code {
     OverBudget = 16,
     /// The budget can't be read, or would leave something unchecked: it names a file the bundle doesn't have.
     BadBudget = 17,
+    /// `--split` was asked for and `rune` is not on `PATH`.
+    RuneMissing = 18,
+    /// `rune` is not the lockfile's revision, or the lockfile doesn't say which one.
+    RuneVersion = 19,
+    /// `rune split` failed, or wrote something that can't be used.
+    SplitFailed = 20,
 }
 
 #[derive(Debug)]

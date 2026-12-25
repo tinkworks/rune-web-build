@@ -2,8 +2,8 @@
 
 Builds a Rune app for the browser, checks its size against a budget, and checks that it starts.
 
-**Status:** `build` works: it compiles a package for the browser, runs `wasm-bindgen`, optionally `wasm-opt`, writes gzip
-and Brotli copies, and checks a size budget. The boot check and the reuse key are not built yet; the plan is in
+**Status:** `build` works: it compiles a package for the browser, runs `wasm-bindgen`, optionally `wasm-opt` and Rune's
+`rune split`, writes gzip and Brotli copies, and checks a size budget. The boot check and the reuse key are not built yet; the plan is in
 [AGENTS.md](AGENTS.md).
 
 ## What it will answer
@@ -39,11 +39,13 @@ rune-web-build build -p mek-app --out target/web --json
   cargo's output shown and its exit code kept. The profile is the package's own (`--profile`, default `release`); cargo's
   `CARGO_PROFILE_*` and `RUSTFLAGS` variables apply as they do for cargo.
 - It then runs `wasm-bindgen --target web` of exactly the version `Cargo.lock` pins, checked before cargo starts. It
-  never downloads `wasm-bindgen` or `wasm-opt`: a missing or wrong one is an error that says what to install (cargo
+  never downloads `wasm-bindgen`, `wasm-opt` or `rune`: a missing or wrong one is an error that says what to install (cargo
   itself may fetch the crates the lockfile names).
 - `--opt z|s|1|2|3|4` runs `wasm-opt` at that level, with the feature flags mek's `web-build.sh` gives it. It is off by
   default (mek measured `-Oz` making Brotli larger) and the report says it did not run. The accepted release is
   `version_126`, the one mek's measurements used; another one is an error.
+- `--split` cuts the module into `main` and the chunks of the app's split points, with `rune split`; see
+  [below](#split-builds).
 - gzip (level 9) and Brotli (quality 11) copies of every `.wasm`, `.js`, `.json` and `.ttf` are written beside the
   file, in parallel on every core. These are mek's levels.
 - The report, as text or `--json`, has each step's time and, per file, raw, gzip and Brotli bytes and the time each
@@ -56,6 +58,29 @@ rune-web-build build -p mek-app --out target/web --json
 - The bundle is written to `<out>.partial` and renamed to `<out>` when everything is done. Once the build has that folder,
   the earlier bundle is removed before anything else is checked, so a build that fails after that leaves no folder and no
   old bundle that looks new. A usage error (exit 2) happens before anything is touched.
+
+### Split builds
+
+```bash
+rune-web-build build -p mek-app --name app --split --out target/web
+rune-web-build build -p mek-app --name app-webgl --split --chunk-tag webgl --features rune/webgl --out target/web-webgl
+```
+
+- `--split` does what Rune's `scripts/web-build.sh --split` does to the module: cargo with the flags `rune split` needs,
+  `rune split`, `wasm-bindgen` on `main` alone, the snippet folders named by content, function names removed (unless
+  `--names`), `wasm-opt` on each file if
+  `--opt` asks for it, and `rune split --finalize-manifest`. The bundle gets the chunks and `split-manifest.json`.
+- `rune` is Rune's CLI, taken from `PATH`. It has to be of the revision `Cargo.lock` pins, checked before cargo starts (not
+  checked when the lockfile has Rune from a path; the report then says so).
+- Each file is compressed once. The Brotli sizes in the manifest are those of the `.br` copies.
+- `--chunk-tag TAG` is for a second variant of the same app: it goes into the chunks' names, and the manifest is
+  `split-manifest-TAG.json`. One build makes one variant.
+- The profile is still the package's own: Rune's script sets a size preset, this tool doesn't. To get the script's bytes,
+  set the variables under [Measured](#measured).
+- The flags go after your own in `CARGO_ENCODED_RUSTFLAGS` if that is set, else in `RUSTFLAGS`. As always when one of these is
+  set, cargo then ignores `rustflags` in its config files.
+- It doesn't write the rest of what Rune's script does: the page, `chunk-loader.js`, `loader.js`, the fonts and other side
+  assets, and `releaseInstance()` in the glue.
 
 ### Size budget
 
@@ -140,9 +165,14 @@ rune-web-build build -p mek-app --out target/web --json |
 | 15 | Another build, or a program it started, is writing to the same `--out`; nothing was changed |
 | 16 | A file of the bundle is larger than its limit in `--budget`; the message names the file, the limit and the growth |
 | 17 | The `--budget` file can't be read or is not a valid budget, or it names a file the bundle doesn't have |
+| 18 | `--split` asked for and `rune` is not on `PATH` |
+| 19 | `rune` is not of the revision in `Cargo.lock`, or `Cargo.lock` has no Rune, several, or one without a revision |
+| 20 | `rune split` failed, or wrote files or a manifest that can't be used |
 | other | cargo's own exit code when `cargo build` fails (101 for a compile error), kept as it is |
 
 ## Measured
+
+### One module
 
 Machine: a 4-vCPU, 3.9 GB x86_64 cloud VM, rustc 1.100.1, `wasm-bindgen` 0.2.129, 2026-12-20. mek's app at the head of
 tinkworks/mek#501 (`9a65fa8`), Rune at `85ff08c`, cold target directories, dependencies fetched beforehand. Both
@@ -158,6 +188,37 @@ panic abort, no debug info), for the one WebGPU variant, without `--split`.
 | `app_bg.wasm` gzip / Brotli | 5,434,098 / 4,015,117 B | 5,438,107 / 4,017,931 B (+0.07%) |
 
 The commands are in the pull request. The numbers are one run each on a shared VM, so each time is rough.
+
+### Split
+
+Machine: a 4-vCPU, 15 GB x86_64 cloud VM (Xeon, 2.10 GHz), rustc 1.100.1, `wasm-bindgen` 0.2.129, node 22, no `wasm-opt` or
+`esbuild`, 2026-12-25. mek's app at tinkworks/mek `80cf35d`, Rune and its `rune` at `85ff08c`. Each side had its own cold target
+directory for its first variant, and dependencies fetched beforehand. In mek's `app` folder:
+
+```bash
+# Rune's script, as mek's ci/Dockerfile calls it: both variants in one run
+RUNE_CLI=rune web-build.sh mek-app --split --dual-gpu --webgl-lto fat --out ref
+
+# This tool, with the script's size preset and path flags
+export CARGO_PROFILE_RELEASE_OPT_LEVEL=z CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
+  CARGO_PROFILE_RELEASE_PANIC=abort CARGO_PROFILE_RELEASE_DEBUG=0 CARGO_PROFILE_RELEASE_STRIP=debuginfo \
+  RUSTFLAGS="--remap-path-prefix=$HOME=/home --remap-path-prefix=$HOME/.cargo=/cargo"
+rune-web-build build -p mek-app --name app --split --out gpu
+rune-web-build build -p mek-app --name app-webgl --split --chunk-tag webgl --features rune/webgl --out webgl
+```
+
+| | `web-build.sh`, then `finish.py`'s `compress()` | `rune-web-build build --split` |
+| --- | --- | --- |
+| both variants, in all | 396 s + 36.6 s | 237.9 s + 125.3 s = 363.2 s |
+| cargo, WebGPU then WebGL | inside the script | 172.1 s, 62.6 s |
+| `rune split` | inside the script | 30.2 s, 31.3 s |
+| gzip and Brotli | sizes inside the script, copies in the 36.6 s | 32.8 s, 28.6 s |
+| `main` and its 23 chunks, each variant | | the same bytes and names |
+| manifest, each variant | | the same values, `build_id` and SHA-256s included, but for `brotli_bytes` |
+| `brotli_bytes`, summed | 4,155,921 / 4,158,795 B (node's encoder) | 4,161,186 / 4,162,458 B (+0.13% / +0.09%) |
+
+The sizes differ because the encoders do: this tool writes those of its own `.br` files. The script's time also has work this
+tool doesn't do (the loaders, the page, the `spell` module), so the two totals are not of the same work. One run each.
 
 ## License
 
