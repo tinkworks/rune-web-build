@@ -3,7 +3,7 @@
 Builds a Rune app for the browser, checks its size against a budget, and checks that it starts.
 
 **Status:** `build` works: it compiles a package for the browser, runs `wasm-bindgen`, optionally `wasm-opt` and Rune's
-`rune split`, and writes gzip and Brotli copies. The size budget, the boot check and the reuse key are not built yet; the plan is in
+`rune split`, writes gzip and Brotli copies, and checks a size budget. The boot check and the reuse key are not built yet; the plan is in
 [AGENTS.md](AGENTS.md).
 
 ## What it will answer
@@ -50,6 +50,7 @@ rune-web-build build -p mek-app --out target/web --json
   file, in parallel on every core. These are mek's levels.
 - The report, as text or `--json`, has each step's time and, per file, raw, gzip and Brotli bytes and the time each
   copy took.
+- `--budget FILE` checks each file's size against a limit: see [Size budget](#size-budget).
 - The module is the artifact cargo reports for the package asked for with `-p`: its `cdylib` library, or the binary named by
   `--bin`. A wasm file built for a dependency, or for another target of the package, is never taken for it. `--name`
   must be one file name (no `/` or `\`, not starting with `.` or `-`); the module has to be among the compressed files.
@@ -81,6 +82,32 @@ rune-web-build build -p mek-app --name app-webgl --split --chunk-tag webgl --fea
 - It doesn't write the rest of what Rune's script does: the page, `chunk-loader.js`, `loader.js`, the fonts and other side
   assets, and `releaseInstance()` in the glue.
 
+### Size budget
+
+`--budget FILE` reads a JSON file, meant to be checked in, with the most bytes each file of the bundle may have:
+
+```json
+{
+  "files": [
+    { "path": "app_bg.wasm", "raw_bytes": 14100000, "gzip_bytes": 5500000, "brotli_bytes": 4100000 }
+  ]
+}
+```
+
+The entries are named as in the `--json` report, so today's sizes make a first budget:
+
+```bash
+rune-web-build build -p mek-app --out target/web --json |
+  jq '{files: [.files[] | {path, raw_bytes, gzip_bytes, brotli_bytes}]}' > web-budget.json
+```
+
+- A file larger than a limit is exit 16. The message names every such file with its size, the limit and the bytes over it. As
+  after any failed build there is no bundle; build without `--budget` to look at one.
+- A file at its limit passes. A file of the bundle that the budget doesn't name also passes, and the report says it has no limit.
+- The budget is read before cargo starts. One that can't be read, has a key the tool doesn't know, lacks one of the three limits, names
+  a file twice or names none is exit 17. So is one that names a file the bundle doesn't have (only the `.wasm`, `.js`, `.json` and `.ttf`
+  files have sizes in the report), unless another file is over its limit: then it is exit 16 and the message has both.
+
 ### What it touches beside `--out`
 
 | Path | What the tool does with it | Its own if |
@@ -95,6 +122,10 @@ rune-web-build build -p mek-app --name app-webgl --split --chunk-tag webgl --fea
 - Anything else at either path when the build starts is kept as it is, whatever it is: exit 14, or 13 if the tool can't read
   it. Nothing has been changed then, so **an earlier bundle in `<out>` is still there** and is not from this build; when
   `<out>.partial` is the problem, the message says so.
+- Before it removes an earlier bundle, the build tries in each of its folders whether files can be removed there (it makes and
+  removes a `.rune-web-build.probe` file). If one is read-only, that is exit 13, the message names the folder, and the earlier bundle is
+  still there, whole. What that doesn't find, such as a single file the system protects, is exit 13 with part of the bundle gone;
+  its `.rune-web-build` file goes last, so the next build still knows it as its own.
 - While one build has `<out>.partial`, a second one to the same `--out` stops with exit 15 and changes nothing. The lock is on
   the `.building` file inside that folder, so it holds however the path is written, also through a linked parent folder. It
   holds only as long as that file is there: if somebody removes or moves the folder, another build can start. The first
@@ -105,9 +136,12 @@ rune-web-build build -p mek-app --name app-webgl --split --chunk-tag webgl --fea
 - The look and what follows it are two steps, so a swap in the short time between them is not always caught. Deleting never
   follows a link put at the folder's path. But a folder swapped in right before the last rename is published (the build looks again and
   then fails with exit 14), and `wasm-bindgen` or `wasm-opt` can write into a folder that is swapped in while it
-  runs (the build stops after it). Don't move or remove `<out>.partial` while a build runs.
+  runs (the build stops after it). If that folder is a second build's, started after `<out>.partial` was removed, the second build
+  can't tell the first one's files from its own: it can publish them, with exit 0. Don't move or remove `<out>.partial` while a build runs.
 - A killed build doesn't block the next one, which clears what it left. If the `wasm-bindgen` or `wasm-opt` it had started is
   still running, the folder stays locked until that ends.
+- `--out` can be on a network file system that has file locks. Tried on Linux with one, sshfs 3.7.3, its client and server on one machine
+  (2026-12-25); not with NFS or SMB. Two machines that share a folder are kept apart only if its locks reach both.
 - `--out` can't end in `.partial` (exit 2).
 
 ## Exit codes
@@ -126,9 +160,11 @@ rune-web-build build -p mek-app --name app-webgl --split --chunk-tag webgl --fea
 | 10 | `--opt` asked for and `wasm-opt` is not on `PATH` |
 | 11 | `wasm-opt` is not the accepted release |
 | 12 | `wasm-opt` failed |
-| 13 | Reading or writing the bundle failed, or there was nothing to compress |
+| 13 | Reading or writing the bundle failed, an earlier one can't be removed, there was nothing to compress, or a compression thread panicked |
 | 14 | `--out` or `<out>.partial` is something this tool didn't write: nothing was changed. Or one of them was moved, removed or replaced during the build: there is no bundle of this build, and what is there now was left |
 | 15 | Another build, or a program it started, is writing to the same `--out`; nothing was changed |
+| 16 | A file of the bundle is larger than its limit in `--budget`; the message names the file, the limit and the growth |
+| 17 | The `--budget` file can't be read or is not a valid budget, or it names a file the bundle doesn't have |
 | 18 | `--split` asked for and `rune` is not on `PATH` |
 | 19 | `rune` is not of the revision in `Cargo.lock`, or `Cargo.lock` has no Rune, several, or one without a revision |
 | 20 | `rune split` failed, or wrote files or a manifest that can't be used |

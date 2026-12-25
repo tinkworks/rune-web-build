@@ -347,6 +347,72 @@ fn text_report_says_when_wasm_opt_did_not_run() {
     assert!(text.contains("app_bg.wasm") && text.contains("300,000"), "{text}");
 }
 
+/// A budget with one limit for the module [`Sandbox::good_cargo`] makes, 300,000 bytes raw.
+fn budget(sb: &Sandbox, file: &str, raw: u64) {
+    let text = format!(r#"{{"files":[{{"path":"{file}","raw_bytes":{raw},"gzip_bytes":300000,"brotli_bytes":300000}}]}}"#);
+    fs::write(sb.proj().join("budget.json"), text).expect("write budget");
+}
+
+#[test]
+fn a_bundle_within_its_budget_passes_and_the_report_says_what_has_no_limit() {
+    let sb = Sandbox::new("budget-within");
+    sb.good_cargo().good_bindgen();
+    budget(&sb, "app_bg.wasm", 300_000);
+    let out = sb.run(&["build", "-p", "app", "--out", "web", "--budget", "budget.json"], true);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("budget: 1 file within the limits in budget.json\nno limit for app.js\n"), "{text}");
+    assert!(sb.out_dir().join("app_bg.wasm").is_file());
+
+    let out = sb.run(&["build", "-p", "app", "--out", "web", "--budget", "budget.json", "--json"], true);
+    let report: Value = serde_json::from_slice(&out.stdout).expect("stdout is JSON");
+    assert_eq!(report["budget"], serde_json::json!({ "file": "budget.json", "files_checked": 1, "files_without_limit": ["app.js"] }));
+
+    let out = sb.run(&["build", "-p", "app", "--out", "web"], true);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("budget: not checked"), "no budget must not read as a passed one");
+}
+
+#[test]
+fn a_file_over_its_budget_is_exit_16_and_names_the_growth() {
+    let sb = Sandbox::new("budget-over");
+    sb.old_bundle();
+    sb.good_cargo().good_bindgen();
+    budget(&sb, "app_bg.wasm", 298_766);
+    let out = sb.run(&["build", "-p", "app", "--out", "web", "--budget", "budget.json"], true);
+    assert_eq!(out.status.code(), Some(16), "{}", stderr(&out));
+    assert!(stderr(&out).contains("app_bg.wasm: raw 300,000 B, limit 298,766 B, 1,234 B over"), "{}", stderr(&out));
+    assert!(out.stdout.is_empty(), "no report of a build that failed");
+    sb.nothing_left_behind();
+}
+
+#[test]
+fn a_budget_that_cannot_be_used_is_exit_17_and_cargo_never_runs() {
+    for text in [None, Some("{\"files\":[]}"), Some("not json")] {
+        let sb = Sandbox::new("budget-bad");
+        sb.old_bundle();
+        sb.cargo("touch \"$PWD/cargo-ran\"").good_bindgen();
+        if let Some(text) = text {
+            fs::write(sb.proj().join("budget.json"), text).expect("write budget");
+        }
+        let out = sb.run(&["build", "-p", "app", "--out", "web", "--budget", "budget.json"], true);
+        assert_eq!(out.status.code(), Some(17), "{text:?}: {}", stderr(&out));
+        assert!(stderr(&out).contains("cannot use the budget budget.json"), "{text:?}: {}", stderr(&out));
+        assert!(!sb.proj().join("cargo-ran").exists(), "{text:?}");
+        sb.nothing_left_behind();
+    }
+}
+
+#[test]
+fn a_budget_for_a_file_the_bundle_does_not_have_is_exit_17() {
+    let sb = Sandbox::new("budget-missing");
+    sb.good_cargo().good_bindgen();
+    budget(&sb, "renamed_bg.wasm", 300_000);
+    let out = sb.run(&["build", "-p", "app", "--out", "web", "--budget", "budget.json"], true);
+    assert_eq!(out.status.code(), Some(17), "{}", stderr(&out));
+    assert!(stderr(&out).contains("renamed_bg.wasm: has a limit, but is not"), "{}", stderr(&out));
+    sb.nothing_left_behind();
+}
+
 /// The real thing: cargo builds `tests/fixtures/hello` for wasm32-unknown-unknown and the real wasm-bindgen of
 /// its lockfile runs. It fails, not skips, where either is missing: CI installs both.
 #[test]
@@ -361,7 +427,7 @@ level=$1; while [ $# -gt 3 ]; do shift; done; echo \"$level\" > \"$OPT_LOG\"; cp
     let path = format!("{}:{}", sb.root.join("bin").display(), std::env::var("PATH").expect("PATH"));
     let out_dir = sb.root.join("bundle");
     let out = Command::new(BIN)
-        .args(["build", "-p", "hello", "--json", "--opt", "s", "--out"])
+        .args(["build", "-p", "hello", "--json", "--opt", "s", "--budget", "budget.json", "--out"])
         .arg(&out_dir)
         .current_dir(&fixture)
         .env("PATH", path)
@@ -386,6 +452,7 @@ level=$1; while [ $# -gt 3 ]; do shift; done; echo \"$level\" > \"$OPT_LOG\"; cp
     let report: Value = serde_json::from_slice(&out.stdout).expect("stdout is JSON");
     assert_eq!(report["wasm_bindgen"], "0.2.129");
     assert_eq!(report["profile"], "release");
+    assert_eq!(report["budget"]["files_checked"], 2, "the fixture's checked-in budget");
 }
 
 /// The real `wasm-opt` too, with the flags the tool gives it, on a module that uses what those flags allow. It
@@ -794,6 +861,23 @@ fn a_build_whose_folder_was_removed_leaves_the_folder_of_the_next_build_alone() 
     }
 }
 
+#[test]
+fn a_working_folder_removed_during_compression_is_exit_14() {
+    let sb = Sandbox::new("removed-in-compression");
+    // Random bytes keep Brotli busy for long after its output file is there, which is what the remover waits for. It
+    // lets go of the lock and of the build's output, so nothing waits for it.
+    sb.cargo(&artifact(APP, "cdylib", "app", "app.wasm").replace("head -c 300000 /dev/zero", "head -c 600000 /dev/urandom")).good_bindgen();
+    let path = sb.root.join("bin/wasm-bindgen");
+    let script = fs::read_to_string(&path).expect("read the fake");
+    let remover = "(while [ -d web.partial ] && ! [ -e web.partial/app_bg.wasm.br ]; do :; done
+while [ -d web.partial ]; do rm -rf web.partial; done) </dev/null >/dev/null 2>&1 &";
+    fs::write(&path, format!("{script}\n{remover}\n")).expect("write the fake");
+    let out = sb.run(&["build", "-p", "app", "--out", "web"], true);
+    assert_eq!(out.status.code(), Some(14), "{}", stderr(&out));
+    assert!(stderr(&out).contains("web.partial was moved, removed or replaced"), "{}", stderr(&out));
+    sb.nothing_left_behind();
+}
+
 // Rule: beside `--out` the tool uses one path, the folder `<out>.partial`, and only when that is its own.
 
 /// The file that says a build works in a folder; it holds the lock.
@@ -962,6 +1046,48 @@ fn a_folder_the_tool_may_not_read_is_exit_13_and_kept() {
         assert!(stderr(&out).contains(message), "{folder}: {}", stderr(&out));
         assert_eq!((describe(&at), describe(&sb.out_dir())), before, "{folder}");
     }
+}
+
+#[test]
+fn an_earlier_bundle_with_a_read_only_folder_is_exit_13_and_whole() {
+    for folder in ["snippets/deep", "snippets", ""] {
+        let sb = Sandbox::new("read-only-in-bundle");
+        sb.good_cargo().good_bindgen();
+        sb.old_bundle();
+        fs::create_dir_all(sb.out_dir().join("snippets/deep")).expect("make folders");
+        for file in ["a.js", "snippets/a.js", "snippets/deep/a.js"] {
+            fs::write(sb.out_dir().join(file), "old").expect("write");
+        }
+        let at = sb.out_dir().join(folder);
+        let chmod = |to: u32| fs::set_permissions(&at, fs::Permissions::from_mode(to)).expect("chmod");
+        chmod(0o555);
+        let before = describe(&sb.out_dir());
+        let out = sb.run(&["build", "-p", "app", "--out", "web"], true);
+        let after = describe(&sb.out_dir());
+        chmod(0o755);
+        assert_eq!(out.status.code(), Some(13), "{folder:?}: {}", stderr(&out));
+        assert!(stderr(&out).contains(folder) && stderr(&out).contains("Nothing was changed"), "{folder:?}: {}", stderr(&out));
+        assert_eq!(after, before, "{folder:?}: the earlier bundle is as it was");
+        assert_eq!(beside(&sb), ["web"], "{folder:?}");
+
+        let next = sb.run(&["build", "-p", "app", "--out", "web"], true);
+        assert_eq!(next.status.code(), Some(0), "{folder:?}, writable again: {}", stderr(&next));
+        assert!(!sb.out_dir().join("snippets").exists(), "{folder:?}: nothing of it is in the new bundle");
+    }
+}
+
+#[test]
+fn an_empty_read_only_folder_or_a_left_probe_in_the_earlier_bundle_is_no_obstacle() {
+    let sb = Sandbox::new("no-obstacle");
+    sb.good_cargo().good_bindgen();
+    sb.old_bundle();
+    let empty = sb.out_dir().join("empty");
+    fs::create_dir(&empty).expect("make a folder");
+    fs::set_permissions(&empty, fs::Permissions::from_mode(0o555)).expect("chmod");
+    fs::write(sb.out_dir().join(".rune-web-build.probe"), "").expect("write");
+    let out = sb.run(&["build", "-p", "app", "--out", "web"], true);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(!empty.exists() && !sb.out_dir().join(".rune-web-build.probe").exists());
 }
 
 #[test]

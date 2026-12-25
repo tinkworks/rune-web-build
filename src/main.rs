@@ -1,5 +1,6 @@
 //! Builds a Rune app for the browser, checks its size against a budget, and checks that it starts.
 
+mod budget;
 mod build;
 mod bundle;
 mod compress;
@@ -37,7 +38,8 @@ enum Command {
     /// is an error that says what to install.
     ///
     /// The bundle is written to the folder `<out>.partial` and renamed. A build first takes that folder, then
-    /// removes the earlier bundle, so one that fails after that leaves no bundle. If another build has the
+    /// removes the earlier bundle, so one that fails after that leaves no bundle. If it finds that it can't remove
+    /// all of the earlier bundle, it removes nothing of it and stops. If another build has the
     /// folder, or if it or `<out>` is something this tool did not write, the build stops and changes nothing; in
     /// the second case an earlier bundle is still there. If the folder is moved, removed or replaced during the
     /// build, the build stops and leaves what is there now. No other path beside `<out>` is used.
@@ -82,6 +84,9 @@ struct BuildArgs {
     /// `webgl`)
     #[arg(long, value_name = "TAG", requires = "split", value_parser = split::chunk_tag)]
     chunk_tag: Option<String>,
+    /// Fail if a file of the bundle is larger than this JSON file allows (see the README). Over it leaves no bundle
+    #[arg(long, value_name = "FILE")]
+    budget: Option<PathBuf>,
     /// Print the report as JSON
     #[arg(long)]
     json: bool,
@@ -136,8 +141,23 @@ fn locked_bindgen(lock: &str, path: &Path) -> Result<String, Failure> {
     }
 }
 
+/// Writes the compressed copies of the bundle's files, and the manifest of a split build with its own copies.
+fn compress_bundle(staging: &bundle::Staging, split: Option<(&split::Split, serde_json::Value)>) -> Result<Vec<compress::Sized>, Failure> {
+    let here = Path::new(".");
+    let mut files = staging.inside(|| compress::compress_all(here, &|| staging.check()))?;
+    if let Some((split, manifest)) = split {
+        // Last, since it holds the sizes of the others' copies.
+        let path = split.manifest(manifest, &files)?;
+        files.extend(staging.inside(|| compress::compress(here, vec![path], &|| staging.check()))?);
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+    }
+    Ok(files)
+}
+
 /// Everything between taking the folder and making it the bundle.
 fn build_in(args: &BuildArgs, staging: &bundle::Staging) -> Result<Report, Failure> {
+    // Before cargo, so that a budget that can't be used doesn't cost a build.
+    let budget = args.budget.as_deref().map(budget::Budget::read).transpose()?;
     let lock_path = build::lockfile()?;
     let lock =
         fs::read_to_string(&lock_path).map_err(|e| Failure::new(Code::NoInput, format!("cannot read {}: {e}", lock_path.display())))?;
@@ -214,14 +234,7 @@ fn build_in(args: &BuildArgs, staging: &bundle::Staging) -> Result<Report, Failu
     };
 
     let start = Instant::now();
-    let here = Path::new(".");
-    let mut files = staging.inside(|| compress::compress_all(here, &|| staging.check()))?;
-    if let (Some(split), Some(manifest)) = (&split, manifest) {
-        // Last, since it holds the sizes of the others' copies.
-        let path = split.manifest(manifest, &files)?;
-        files.extend(staging.inside(|| compress::compress(here, vec![path], &|| staging.check()))?);
-        files.sort_by(|a, b| a.path.cmp(&b.path));
-    }
+    let files = compress_bundle(staging, split.as_ref().zip(manifest))?;
     let busy = |pick: fn(&compress::Sized) -> std::time::Duration| files.iter().map(pick).sum::<std::time::Duration>();
     steps.push(Step {
         name: "compress",
@@ -236,6 +249,7 @@ fn build_in(args: &BuildArgs, staging: &bundle::Staging) -> Result<Report, Failu
     if !files.iter().any(|f| f.path == Path::new(&module_name)) {
         return Err(Failure::new(Code::BindgenFailed, format!("{module_name} is not among the compressed files of the bundle")));
     }
+    let budget = budget.map(|b| b.check(&files)).transpose()?;
     Ok(Report {
         package: args.package.clone(),
         profile: args.profile.clone(),
@@ -245,6 +259,7 @@ fn build_in(args: &BuildArgs, staging: &bundle::Staging) -> Result<Report, Failu
         module_before_opt,
         module_after_opt,
         files,
+        budget,
     })
 }
 

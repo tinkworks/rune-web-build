@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use crate::budget::Within;
 use crate::compress::Sized;
 
 pub(crate) struct Step {
@@ -25,10 +26,12 @@ pub(crate) struct Report {
     pub(crate) module_before_opt: u64,
     pub(crate) module_after_opt: u64,
     pub(crate) files: Vec<Sized>,
+    /// `None` when no budget was asked for.
+    pub(crate) budget: Option<Within>,
 }
 
 /// 13652907 as `13,652,907`.
-fn grouped(n: u64) -> String {
+pub(crate) fn grouped(n: u64) -> String {
     let digits = n.to_string();
     let mut out = String::new();
     for (i, c) in digits.chars().enumerate() {
@@ -38,6 +41,10 @@ fn grouped(n: u64) -> String {
         out.push(c);
     }
     out
+}
+
+fn files(n: usize) -> String {
+    format!("{n} file{}", if n == 1 { "" } else { "s" })
 }
 
 fn secs(d: Duration) -> String {
@@ -64,6 +71,13 @@ impl Report {
                 grouped(f.brotli)
             );
         }
+        let _ = match &self.budget {
+            None => writeln!(s, "\nbudget: not checked, no --budget was given"),
+            Some(b) => writeln!(s, "\nbudget: {} within the limits in {}", files(b.checked), b.file.display()),
+        };
+        for path in self.budget.iter().flat_map(|b| &b.without_limit) {
+            let _ = writeln!(s, "no limit for {}", path.display());
+        }
         s
     }
 
@@ -87,6 +101,13 @@ impl Report {
                 })
             })
             .collect();
+        let budget = self.budget.as_ref().map(|b| {
+            json!({
+                "file": b.file.display().to_string(),
+                "files_checked": b.checked,
+                "files_without_limit": b.without_limit.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+            })
+        });
         json!({
             "package": self.package,
             "profile": self.profile,
@@ -96,6 +117,7 @@ impl Report {
             "module_bytes_after_wasm_opt": self.module_after_opt,
             "steps": steps,
             "files": files,
+            "budget": budget,
         })
     }
 }
