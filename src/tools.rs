@@ -1,10 +1,14 @@
 //! The programs this tool runs and the versions it accepts of them. It never downloads
-//! `wasm-bindgen`, `wasm-opt` or the browser: a missing or wrong one is an error that says what to install.
+//! `wasm-bindgen`, `wasm-opt`, `rune` or the browser: a missing or wrong one is an error that says what to install.
 
+use std::env;
+use std::ffi::OsStr;
 use std::io;
-use std::process::{Command, Stdio};
+use std::path::{self, PathBuf};
+use std::process::{Command, Output, Stdio};
 
 use crate::failure::{Code, Failure};
+use crate::lockfile;
 
 /// The `wasm-opt` (binaryen) release this tool accepts, the one mek's app was measured with.
 pub(crate) const WASM_OPT_VERSION: u32 = 126;
@@ -25,14 +29,25 @@ const BROWSER_ARCHIVE: Option<(&str, &str)> = if cfg!(all(target_os = "linux", t
     None
 };
 
-/// What `program --version` prints, or `None` when there is no such program on `PATH`.
-fn version_line(program: &str) -> Result<Option<String>, Failure> {
+/// `program --version`, or `None` when there is no such program on `PATH`.
+fn run_version(program: impl AsRef<OsStr>) -> Result<Option<Output>, Failure> {
+    let program = program.as_ref();
     let out = match Command::new(program).arg("--version").stdin(Stdio::null()).output() {
         Ok(out) => out,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(Failure::new(Code::Io, format!("{program} --version could not run: {e}"))),
+        Err(e) => return Err(Failure::new(Code::Io, format!("{} --version could not run: {e}", program.display()))),
     };
-    Ok(Some(String::from_utf8_lossy(&out.stdout).trim().to_string()))
+    Ok(Some(out))
+}
+
+/// The line `program --version` prints.
+fn line_of(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// What `program --version` prints, or `None` when there is no such program on `PATH`.
+fn version_line(program: impl AsRef<OsStr>) -> Result<Option<String>, Failure> {
+    Ok(run_version(program)?.as_ref().map(line_of))
 }
 
 /// `wasm-bindgen` at exactly `want`, the lockfile's version.
@@ -76,19 +91,71 @@ pub(crate) fn check_browser() -> Result<(), Failure> {
         ),
         None => "there is no pinned archive of it for this machine".to_string(),
     };
-    match version_line(BROWSER)? {
-        None => Err(Failure::new(Code::BrowserMissing, format!("{BROWSER} is not on PATH; {install}"))),
-        Some(line) if line == format!("Google Chrome for Testing {BROWSER_VERSION}") => Ok(()),
-        Some(line) => Err(Failure::new(
+    let Some(out) = run_version(BROWSER)? else {
+        return Err(Failure::new(Code::BrowserMissing, format!("{BROWSER} is not on PATH; {install}")));
+    };
+    // One that can't start, for example without a library it needs, says no version. Installing it again doesn't help.
+    if !out.status.success() {
+        let said = String::from_utf8_lossy(&out.stderr);
+        return Err(Failure::new(Code::BrowserFailed, format!("{BROWSER} --version failed ({}): {}", out.status, said.trim())));
+    }
+    match line_of(&out) {
+        line if line == format!("Google Chrome for Testing {BROWSER_VERSION}") => Ok(()),
+        line => Err(Failure::new(
             Code::BrowserVersion,
             format!("`{line}` is what {BROWSER} on PATH says it is, but this tool accepts {BROWSER_VERSION}; {install}"),
         )),
     }
 }
 
+/// The revision in `rune 0.0.1 (85ff08c8e227)`: the first 12 digits.
+fn rune_revision(line: &str) -> Option<&str> {
+    let revision = line.strip_prefix("rune ")?.split_once('(')?.1.strip_suffix(')')?;
+    (revision.len() >= 7 && revision.chars().all(|c| c.is_ascii_hexdigit())).then_some(revision)
+}
+
+/// `rune` at the revision the lockfile pins, and what to say of it in the report. Called only for a split build.
+/// The path, since it is run without a `PATH`.
+pub(crate) fn check_rune(lock: &str) -> Result<(PathBuf, String), Failure> {
+    let wrong = |message: String| Err(Failure::new(Code::RuneVersion, message));
+    let source = match lockfile::sources_of(lock, "rune").as_slice() {
+        [one] => one.clone(),
+        [] => return wrong("Cargo.lock has no rune: --split is for an app that uses Rune's split points".to_string()),
+        many => return wrong(format!("Cargo.lock has {} packages called rune: there must be one", many.len())),
+    };
+    let Some(path) = env::var_os("PATH").and_then(|path| env::split_paths(&path).map(|dir| dir.join("rune")).find(|p| p.is_file())) else {
+        return Err(Failure::new(
+            Code::RuneMissing,
+            "rune is not on PATH, and --split was asked for; build it in a checkout of the Rune revision in Cargo.lock: cargo build --locked --release -p rune-cli",
+        ));
+    };
+    let path = path::absolute(&path).map_err(|e| Failure::new(Code::Io, format!("cannot find {}: {e}", path.display())))?;
+    let line = version_line(&path)?.unwrap_or_default();
+    let pinned = match source.as_deref().map(|s| s.rsplit_once('#')) {
+        // A Rune in the same workspace, or at a path: the lockfile says nothing of its revision.
+        None => return Ok((path, format!("{line}; Cargo.lock has rune from a path, so its revision was not checked"))),
+        Some(Some((_, commit))) => commit,
+        Some(None) => return wrong("Cargo.lock has rune from a place without a revision, so no `rune` can be told to fit".to_string()),
+    };
+    match rune_revision(&line) {
+        Some(revision) if pinned.starts_with(revision) => Ok((path, format!("{revision}, the lockfile's"))),
+        _ => wrong(format!(
+            "`{line}` is on PATH but the lockfile pins Rune {pinned}; build it in a checkout of that revision: cargo build --locked --release -p rune-cli"
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::wasm_opt_release;
+    use super::{rune_revision, wasm_opt_release};
+
+    #[test]
+    fn reads_the_revision_of_rune() {
+        assert_eq!(rune_revision("rune 0.0.1 (85ff08c8e227)"), Some("85ff08c8e227"));
+        for none in ["", "rune 0.0.1", "rune 0.0.1 ()", "rune 0.0.1 (8)", "rune 0.0.1 (unknown-rev)", "other 0.0.1 (85ff08c8e227)"] {
+            assert_eq!(rune_revision(none), None, "{none}");
+        }
+    }
 
     #[test]
     fn reads_the_release_number() {

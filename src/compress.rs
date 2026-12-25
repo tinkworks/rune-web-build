@@ -129,14 +129,19 @@ fn side_by_side<J: Sync, T: Send>(jobs: &[J], work: impl Fn(&J) -> Result<T, Fai
     Ok(done.into_inner().unwrap_or_default())
 }
 
-/// Compresses every wasm, script, manifest and font under `dir`, the biggest jobs first so they overlap
-/// instead of waiting in a queue behind small ones. Errors if there is nothing to compress.
+/// Compresses every wasm, script, manifest and font under `dir`. Errors if there is nothing to compress.
 pub(crate) fn compress_all(dir: &Path, check: Check) -> Result<Vec<Sized>, Failure> {
     let mut paths = Vec::new();
     files(dir, &mut paths)?;
     if paths.is_empty() {
         return Err(Failure::new(Code::Io, format!("nothing to compress under {}", dir.display())));
     }
+    compress(dir, paths, check)
+}
+
+/// Compresses `paths`, files under `dir`, the biggest jobs first so they overlap instead of waiting in a queue
+/// behind small ones.
+pub(crate) fn compress(dir: &Path, mut paths: Vec<PathBuf>, check: Check) -> Result<Vec<Sized>, Failure> {
     let mut jobs = Vec::new();
     for path in &paths {
         let raw = fs::metadata(path).map_err(|e| io("cannot read", path, &e))?.len();

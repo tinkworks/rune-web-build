@@ -1,5 +1,6 @@
 //! The build: cargo for `wasm32-unknown-unknown`, `wasm-bindgen`, then `wasm-opt` if asked for.
 
+use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -9,6 +10,7 @@ use serde_json::Value;
 
 use crate::bundle::Staging;
 use crate::failure::{Code, Failure};
+use crate::split;
 
 pub(crate) const TARGET: &str = "wasm32-unknown-unknown";
 
@@ -19,6 +21,8 @@ pub(crate) struct Compile<'a> {
     pub(crate) features: Option<&'a str>,
     pub(crate) no_default_features: bool,
     pub(crate) profile: &'a str,
+    /// With what `rune split` needs in the module ([`split::rustflags`]).
+    pub(crate) split: bool,
 }
 
 /// The `Cargo.lock` of the workspace the current folder is in. Cargo itself says where that is.
@@ -107,6 +111,10 @@ pub(crate) fn cargo(c: &Compile) -> Result<PathBuf, Failure> {
     if c.no_default_features {
         cmd.arg("--no-default-features");
     }
+    if c.split {
+        let (variable, flags) = split::rustflags(env::var_os("CARGO_ENCODED_RUSTFLAGS"), env::var_os("RUSTFLAGS"));
+        cmd.env(variable, flags);
+    }
     // Cargo's diagnostics and progress stay on our stderr; its stdout is the JSON read below.
     let mut child = cmd
         .stdin(Stdio::null())
@@ -149,13 +157,17 @@ pub(crate) fn cargo(c: &Compile) -> Result<PathBuf, Failure> {
 }
 
 /// Runs `wasm-bindgen` on `wasm` into the working folder and returns the module it wrote, `<name>_bg.wasm`. Its
-/// standard input, which it doesn't read, is the lock ([`Staging::lock_for_child`]).
-pub(crate) fn bindgen(wasm: &Path, staging: &Staging, name: &str, keep_names: bool) -> Result<PathBuf, Failure> {
+/// standard input, which it doesn't read, is the lock ([`Staging::lock_for_child`]). For a `split` module it keeps
+/// what the linker exported: the chunks import it.
+pub(crate) fn bindgen(wasm: &Path, staging: &Staging, name: &str, keep_names: bool, split: bool) -> Result<PathBuf, Failure> {
     let out_dir = staging.dir();
     let mut cmd = Command::new("wasm-bindgen");
     cmd.args(["--target", "web", "--out-dir"]).arg(out_dir).args(["--out-name", name]);
     if !keep_names {
         cmd.arg("--remove-name-section");
+    }
+    if split {
+        cmd.arg("--keep-lld-exports");
     }
     let status = cmd
         .arg(wasm)
@@ -201,7 +213,7 @@ pub(crate) fn wasm_opt(module: &Path, staging: &Staging, level: &str, keep_names
     if !status.success() || !staged.is_file() {
         return Err(Failure::new(Code::OptFailed, format!("wasm-opt -O{level} failed ({status})")));
     }
-    let name = |path: &Path| PathBuf::from(path.file_name().unwrap_or_default());
+    let name = |path: &Path| path.strip_prefix(staging.dir()).unwrap_or(path).to_path_buf();
     staging.inside(|| {
         fs::rename(name(&staged), name(module)).map_err(|e| Failure::new(Code::Io, format!("cannot replace {}: {e}", module.display())))
     })

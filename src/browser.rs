@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use crate::failure::{Code, Failure};
 use crate::tools;
 
-const FLAGS: [&str; 9] = [
+const FLAGS: &[&str] = &[
     "--remote-debugging-pipe",
     // Containers, root and Ubuntu's defaults don't allow the sandbox. The page is the user's own build.
     "--no-sandbox",
@@ -28,6 +28,14 @@ const FLAGS: [&str; 9] = [
     "--enable-unsafe-swiftshader",
     // On Linux WebGPU is behind this.
     "--enable-unsafe-webgpu",
+    // There it also needs Vulkan to hand a canvas its texture: without it the device is lost at the first one. All of it in
+    // software, as WebGL2.
+    #[cfg(target_os = "linux")]
+    "--enable-features=Vulkan",
+    #[cfg(target_os = "linux")]
+    "--use-vulkan=swiftshader",
+    #[cfg(target_os = "linux")]
+    "--use-webgpu-adapter=swiftshader",
     // Nothing but this machine: an app that starts only with the network's help would make this check depend on it.
     "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
     "--no-proxy-server",

@@ -10,6 +10,8 @@ mod failure;
 mod lockfile;
 mod report;
 mod serve;
+mod snippets;
+mod split;
 mod tools;
 
 use std::fs;
@@ -35,7 +37,7 @@ enum Command {
     /// Compile a package for the browser, run wasm-bindgen, optionally wasm-opt, then gzip and brotli.
     ///
     /// Run it in the package's workspace: cargo picks that folder's toolchain and Cargo.lock, and may fetch
-    /// the crates the lockfile names. The tool never downloads wasm-bindgen or wasm-opt: a missing or wrong one
+    /// the crates the lockfile names. The tool never downloads wasm-bindgen, wasm-opt or rune: a missing or wrong one
     /// is an error that says what to install.
     ///
     /// The bundle is written to the folder `<out>.partial` and renamed. A build first takes that folder, then
@@ -69,6 +71,7 @@ struct BootArgs {
 }
 
 #[derive(Args)]
+#[expect(clippy::struct_excessive_bools, reason = "each is a flag of the command line")]
 struct BuildArgs {
     /// The one package to compile: a name, `name@version`, or another form cargo's `-p` takes, without patterns
     #[arg(short, long, value_parser = one_package)]
@@ -98,6 +101,13 @@ struct BuildArgs {
     /// Keep the function names in the module (wasm-bindgen's name section; wasm-opt's `-g`)
     #[arg(long)]
     names: bool,
+    /// Cut the module into `main` and lazily loaded chunks with `rune split` (Rune's CLI, at the lockfile's revision)
+    #[arg(long)]
+    split: bool,
+    /// Put this in the chunks' names and the manifest's, for a second variant of the same app (Rune's script uses
+    /// `webgl`)
+    #[arg(long, value_name = "TAG", requires = "split", value_parser = split::chunk_tag)]
+    chunk_tag: Option<String>,
     /// Fail if a file of the bundle is larger than this JSON file allows (see the README). Over it leaves no bundle
     #[arg(long, value_name = "FILE")]
     budget: Option<PathBuf>,
@@ -140,6 +150,34 @@ fn build(args: &BuildArgs) -> Result<Report, Failure> {
     }
 }
 
+/// The one `wasm-bindgen` version that `lock`, the text of `path`, pins.
+fn locked_bindgen(lock: &str, path: &Path) -> Result<String, Failure> {
+    match lockfile::versions_of(lock, "wasm-bindgen").as_slice() {
+        [one] => Ok(one.clone()),
+        [] => Err(Failure::new(
+            Code::NoBindgenInLock,
+            format!("{} has no wasm-bindgen: add the crate to the package that is built for the browser", path.display()),
+        )),
+        many => Err(Failure::new(
+            Code::NoBindgenInLock,
+            format!("{} pins wasm-bindgen {}: there must be one version", path.display(), many.join(" and ")),
+        )),
+    }
+}
+
+/// Writes the compressed copies of the bundle's files, and the manifest of a split build with its own copies.
+fn compress_bundle(staging: &bundle::Staging, split: Option<(&split::Split, serde_json::Value)>) -> Result<Vec<compress::Sized>, Failure> {
+    let here = Path::new(".");
+    let mut files = staging.inside(|| compress::compress_all(here, &|| staging.check()))?;
+    if let Some((split, manifest)) = split {
+        // Last, since it holds the sizes of the others' copies.
+        let path = split.manifest(manifest, &files)?;
+        files.extend(staging.inside(|| compress::compress(here, vec![path], &|| staging.check()))?);
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+    }
+    Ok(files)
+}
+
 /// Everything between taking the folder and making it the bundle.
 fn build_in(args: &BuildArgs, staging: &bundle::Staging) -> Result<Report, Failure> {
     // Before cargo, so that a budget that can't be used doesn't cost a build.
@@ -147,26 +185,13 @@ fn build_in(args: &BuildArgs, staging: &bundle::Staging) -> Result<Report, Failu
     let lock_path = build::lockfile()?;
     let lock =
         fs::read_to_string(&lock_path).map_err(|e| Failure::new(Code::NoInput, format!("cannot read {}: {e}", lock_path.display())))?;
-    let bindgen_version = match lockfile::versions_of(&lock, "wasm-bindgen").as_slice() {
-        [one] => one.clone(),
-        [] => {
-            return Err(Failure::new(
-                Code::NoBindgenInLock,
-                format!("{} has no wasm-bindgen: add the crate to the package that is built for the browser", lock_path.display()),
-            ));
-        }
-        many => {
-            return Err(Failure::new(
-                Code::NoBindgenInLock,
-                format!("{} pins wasm-bindgen {}: there must be one version", lock_path.display(), many.join(" and ")),
-            ));
-        }
-    };
+    let bindgen_version = locked_bindgen(&lock, &lock_path)?;
     tools::check_bindgen(&bindgen_version)?;
     let run_opt = args.opt != "none";
     if run_opt {
         tools::check_wasm_opt()?;
     }
+    let rune = if args.split { Some(tools::check_rune(&lock)?) } else { None };
 
     let mut steps = Vec::new();
 
@@ -177,6 +202,7 @@ fn build_in(args: &BuildArgs, staging: &bundle::Staging) -> Result<Report, Failu
         features: args.features.as_deref(),
         no_default_features: args.no_default_features,
         profile: &args.profile,
+        split: args.split,
     })?;
     steps.push(Step { name: "cargo", time: Some(start.elapsed()), note: format!("{} for {}", args.package, build::TARGET) });
 
@@ -186,14 +212,30 @@ fn build_in(args: &BuildArgs, staging: &bundle::Staging) -> Result<Report, Failu
         .or_else(|| wasm.file_stem().map(|s| s.to_string_lossy().into_owned()))
         .unwrap_or_else(|| args.package.replace('-', "_"));
     file_name(&name).map_err(|e| Failure::new(Code::BindgenFailed, format!("the module's name: {e}")))?;
+
+    let split = if let Some((rune, version)) = &rune {
+        let start = Instant::now();
+        let split = split::Split::cut(rune, staging, &wasm, args.chunk_tag.as_deref())?;
+        steps.push(Step { name: "rune split", time: Some(start.elapsed()), note: version.clone() });
+        Some(split)
+    } else {
+        None
+    };
+
     let start = Instant::now();
-    let module = build::bindgen(&wasm, staging, &name, args.names)?;
+    let module = build::bindgen(&split.as_ref().map_or(wasm, split::Split::main), staging, &name, args.names, args.split)?;
     steps.push(Step { name: "wasm-bindgen", time: Some(start.elapsed()), note: format!("{bindgen_version}, the lockfile's") });
 
+    if let Some(split) = &split {
+        split.tidy(&name, args.names)?;
+    }
     let module_before_opt = size(&module)?;
     if run_opt {
         let start = Instant::now();
         build::wasm_opt(&module, staging, &args.opt, args.names)?;
+        for chunk in split.iter().flat_map(split::Split::chunks) {
+            build::wasm_opt(&chunk, staging, &args.opt, args.names)?;
+        }
         steps.push(Step {
             name: "wasm-opt",
             time: Some(start.elapsed()),
@@ -204,8 +246,19 @@ fn build_in(args: &BuildArgs, staging: &bundle::Staging) -> Result<Report, Failu
     }
     let module_after_opt = size(&module)?;
 
+    let module_name = format!("{name}_bg.wasm");
+    let manifest = match &split {
+        Some(split) => {
+            let start = Instant::now();
+            let manifest = split.finalize(&module_name)?;
+            steps.push(Step { name: "rune finalize", time: Some(start.elapsed()), note: "names the chunks after their bytes".to_string() });
+            Some(manifest)
+        }
+        None => None,
+    };
+
     let start = Instant::now();
-    let files = staging.inside(|| compress::compress_all(Path::new("."), &|| staging.check()))?;
+    let files = compress_bundle(staging, split.as_ref().zip(manifest))?;
     let busy = |pick: fn(&compress::Sized) -> std::time::Duration| files.iter().map(pick).sum::<std::time::Duration>();
     steps.push(Step {
         name: "compress",
@@ -217,7 +270,6 @@ fn build_in(args: &BuildArgs, staging: &bundle::Staging) -> Result<Report, Failu
         ),
     });
 
-    let module_name = format!("{name}_bg.wasm");
     if !files.iter().any(|f| f.path == Path::new(&module_name)) {
         return Err(Failure::new(Code::BindgenFailed, format!("{module_name} is not among the compressed files of the bundle")));
     }

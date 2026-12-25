@@ -1143,6 +1143,233 @@ fn help_does_not_say_the_tool_downloads_nothing() {
     assert!(text.contains("never downloads wasm-bindgen"), "{text}");
 }
 
+const RUNE_LOCK: &str = "\n[[package]]\nname = \"rune\"\nversion = \"0.0.1\"\nsource = \"git+https://github.com/anomalyco/rune?rev=85ff08c#85ff08c8e227c109537c6e6c2aa177ff53583ddd\"\n";
+
+impl Sandbox {
+    /// Rune in the lockfile, and a `rune` that says it is `version`.
+    fn rune(&self, version: &str, split: &str) -> &Self {
+        fs::write(self.proj().join("Cargo.lock"), format!("{LOCK}{RUNE_LOCK}")).expect("write lock");
+        self.fake("rune", &format!("if [ \"$1\" = --version ]; then echo '{version}'; exit 0; fi\n{split}"))
+    }
+
+    /// A `rune split` that does what the real one does, as far as this tool can see: `--out-dir` gets `main`, two
+    /// chunks with a name section and the manifest; `--finalize-manifest` names the chunks anew and marks `main`. Both
+    /// compress every file, only for its size, if there is a `brotli` on `PATH`. It uses the shell's builtins alone,
+    /// and `/bin/cp` and `/bin/mv` by path: it is run without a `PATH`.
+    fn good_rune(&self) -> &Self {
+        self.rune(
+            "rune 0.0.1 (85ff08c8e227)",
+            r#"echo "$*" >> "$PWD/rune-args"
+if command -v brotli > /dev/null; then brotli; fi
+manifest() { printf '{"build_id":"0123456789abcdef","chunks":[{"brotli_bytes":null,"file":"%s","hash":"h","imports":["shared"],"name":"inbox","raw_bytes":1,"split_points":["p"]}],"main":{"brotli_bytes":null,"file":"main.wasm","hash":"m","raw_bytes":1},"shared":{"brotli_bytes":null,"file":"%s","hash":"s","imports":[],"name":"shared","raw_bytes":1,"split_points":[]}}\n' "$1" "$2"; }
+if [ "$2" = --finalize-manifest ]; then
+  cd "$3" && /bin/mv inbox.old.wasm inbox.new.wasm && /bin/mv shared.old.wasm shared.new.wasm && printf stamp >> main.wasm
+  manifest inbox.new.wasm shared.new.wasm > split-manifest.json
+else
+  mkdir=/bin/mkdir; $mkdir "$4" && /bin/cp "$2" "$4/main.wasm" && cd "$4"
+  printf '\0asm\001\0\0\0\001\004\001\140\0\0\0\006\004namex' > inbox.old.wasm
+  printf '\0asm\001\0\0\0\0\005\004keep\0\005\004name' > shared.old.wasm
+  manifest inbox.old.wasm shared.old.wasm > split-manifest.json
+fi"#,
+        )
+    }
+
+    /// A `brotli` that says it ran.
+    fn brotli(&self) -> &Self {
+        self.fake("brotli", &format!("echo ran >> '{}'", self.root.join("brotli-ran").display()))
+    }
+
+    /// A cargo as [`Self::good_cargo`], that keeps the `RUSTFLAGS` it was given.
+    fn cargo_with_flags(&self) -> &Self {
+        self.cargo(&format!("printf '%s' \"$RUSTFLAGS\" > \"$PWD/rustflags\"; {}", artifact(APP, "cdylib", "app", "app.wasm")))
+    }
+}
+
+/// The names in `dir`, sorted, without the compressed copies.
+fn bundle(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> =
+        fs::read_dir(dir).expect("read bundle").map(|e| e.expect("entry").file_name().to_string_lossy().into_owned()).collect();
+    names.retain(|n| !Path::new(n).extension().is_some_and(|e| e == "gz" || e == "br"));
+    names.sort();
+    names
+}
+
+#[test]
+fn a_split_build_compresses_each_chunk_once_and_the_manifest_has_those_sizes() {
+    let sb = Sandbox::new("split");
+    sb.cargo_with_flags().good_bindgen().good_rune().brotli();
+    let out = sb.run(&["build", "-p", "app", "--out", "web", "--split", "--json"], true);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let web = sb.out_dir();
+    assert_eq!(bundle(&web), [".rune-web-build", "app.js", "app_bg.wasm", "inbox.new.wasm", "shared.new.wasm", "split-manifest.json"]);
+    let flags = fs::read_to_string(sb.proj().join("rustflags")).expect("flags");
+    assert_eq!(flags, "--cfg rune_wasm_split -C link-arg=--emit-relocs -C link-arg=--no-merge-data-segments");
+    assert!(!sb.root.join("brotli-ran").exists(), "rune compressed the chunks a second time");
+
+    // Without the name section, and with every other byte.
+    assert_eq!(fs::read(web.join("inbox.new.wasm")).expect("chunk"), b"\0asm\x01\0\0\0\x01\x04\x01\x60\0\0");
+    assert_eq!(fs::read(web.join("shared.new.wasm")).expect("chunk"), b"\0asm\x01\0\0\0\0\x05\x04keep");
+    assert!(fs::read(web.join("app_bg.wasm")).expect("main").ends_with(b"stamp"), "main is the one rune finished");
+
+    let report: Value = serde_json::from_slice(&out.stdout).expect("stdout is JSON");
+    let steps: Vec<&str> = report["steps"].as_array().expect("steps").iter().map(|s| s["name"].as_str().expect("name")).collect();
+    assert_eq!(steps, ["cargo", "rune split", "wasm-bindgen", "wasm-opt", "rune finalize", "compress"]);
+    let files = report["files"].as_array().expect("files");
+    let manifest: Value = serde_json::from_slice(&fs::read(web.join("split-manifest.json")).expect("manifest")).expect("JSON");
+    assert_eq!(manifest["main"]["file"], "app_bg.wasm");
+    for entry in [&manifest["main"], &manifest["shared"], &manifest["chunks"][0]] {
+        let name = entry["file"].as_str().expect("file");
+        let bytes = fs::read(web.join(name)).expect("file of the manifest");
+        assert_eq!(entry["raw_bytes"], bytes.len(), "{name}");
+        assert_eq!(entry["brotli_bytes"], fs::metadata(web.join(format!("{name}.br"))).expect("br").len(), "{name}");
+        assert_eq!(read_br(&web.join(format!("{name}.br"))), bytes, "{name}");
+        let reported = files.iter().find(|f| f["path"] == name).expect("in the report");
+        assert_eq!(entry["brotli_bytes"], reported["brotli_bytes"], "{name}");
+        let sum = Command::new("sha256sum").arg(web.join(name)).output().expect("sha256sum");
+        assert!(sum.stdout.starts_with(entry["sha256"].as_str().expect("sha256").as_bytes()), "{name}");
+    }
+    assert_eq!(manifest["chunks"][0]["imports"][0], "shared", "what rune wrote is kept");
+    assert_eq!(read_br(&web.join("split-manifest.json.br")), fs::read(web.join("split-manifest.json")).expect("manifest"));
+    assert!(files.iter().any(|f| f["path"] == "split-manifest.json"));
+}
+
+#[test]
+fn a_chunk_tag_is_given_to_rune_and_names_the_manifest() {
+    let sb = Sandbox::new("split-tag");
+    sb.good_cargo().good_bindgen().good_rune();
+    let out = sb.run(&["build", "-p", "app", "--out", "web", "--name", "app-webgl", "--split", "--chunk-tag", "webgl"], true);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(sb.out_dir().join("split-manifest-webgl.json").is_file() && !sb.out_dir().join("split-manifest.json").exists());
+    let args = fs::read_to_string(sb.proj().join("rune-args")).expect("rune ran");
+    assert_eq!(args.lines().filter(|l| l.ends_with("--chunk-tag webgl")).count(), 2, "{args}");
+
+    for args in [&["--chunk-tag", "webgl"][..], &["--split", "--chunk-tag", "../x"]] {
+        let out = sb.run(&[&["build", "-p", "app", "--out", "web"], args].concat(), true);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {}", stderr(&out));
+    }
+}
+
+#[test]
+fn wasm_opt_runs_on_main_and_on_every_chunk() {
+    let sb = Sandbox::new("split-opt");
+    sb.good_cargo().good_bindgen().good_rune().fake(
+        "wasm-opt",
+        "if [ \"$1\" = --version ]; then echo 'wasm-opt version 126 (version_126)'; exit 0; fi
+while [ $# -gt 3 ]; do shift; done; echo \"${1##*/}\" >> \"$PWD/optimized\"; cp \"$1\" \"$3\"; printf opt >> \"$3\"",
+    );
+    let out = sb.run(&["build", "-p", "app", "--out", "web", "--split", "--opt", "z"], true);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(fs::read_to_string(sb.proj().join("optimized")).expect("ran"), "app_bg.wasm\nshared.old.wasm\ninbox.old.wasm\n");
+    for chunk in ["shared.new.wasm", "inbox.new.wasm"] {
+        assert!(fs::read(sb.out_dir().join(chunk)).expect("chunk").ends_with(b"opt"), "{chunk}");
+    }
+}
+
+#[test]
+fn split_without_rune_on_path_is_exit_18_and_cargo_never_runs() {
+    let sb = Sandbox::new("rune-missing");
+    sb.old_bundle();
+    sb.cargo("touch \"$PWD/cargo-ran\"").good_bindgen().good_rune();
+    fs::remove_file(sb.root.join("bin/rune")).expect("remove rune");
+    let out = sb.run(&["build", "-p", "app", "--out", "web", "--split"], true);
+    assert_eq!(out.status.code(), Some(18), "{}", stderr(&out));
+    assert!(stderr(&out).contains("-p rune-cli"), "{}", stderr(&out));
+    assert!(!sb.proj().join("cargo-ran").exists());
+    sb.nothing_left_behind();
+}
+
+#[test]
+fn a_rune_that_is_not_the_lockfiles_is_exit_19() {
+    let sb = Sandbox::new("rune-version");
+    sb.cargo("touch \"$PWD/cargo-ran\"").good_bindgen();
+    for version in ["rune 0.0.1 (0123456789ab)", "rune 0.0.1"] {
+        sb.rune(version, "exit 1");
+        let out = sb.run(&["build", "-p", "app", "--out", "web", "--split"], true);
+        assert_eq!(out.status.code(), Some(19), "{version}: {}", stderr(&out));
+        assert!(stderr(&out).contains("85ff08c8e227c109537c6e6c2aa177ff53583ddd"), "{}", stderr(&out));
+    }
+    fs::write(sb.proj().join("Cargo.lock"), LOCK).expect("a lockfile without rune");
+    let out = sb.run(&["build", "-p", "app", "--out", "web", "--split"], true);
+    assert_eq!(out.status.code(), Some(19), "{}", stderr(&out));
+    assert!(!sb.proj().join("cargo-ran").exists());
+    sb.nothing_left_behind();
+}
+
+#[test]
+fn a_rune_split_that_fails_or_names_a_bad_file_is_exit_20() {
+    let sb = Sandbox::new("rune-fails");
+    sb.good_cargo().good_bindgen();
+    let writes = |file: &str| {
+        format!(
+            "/bin/mkdir \"$4\"; /bin/cp \"$2\" \"$4/main.wasm\"; echo '{{\"main\":{{\"file\":\"main.wasm\"}},\"chunks\":[{{\"file\":\"{file}\"}}]}}' > \"$4/split-manifest.json\""
+        )
+    };
+    for split in ["echo 'no split points' >&2; exit 1", "exit 0", &writes("../../app.wasm"), &writes("app.js")] {
+        sb.rune("rune 0.0.1 (85ff08c8e227)", split);
+        let out = sb.run(&["build", "-p", "app", "--out", "web", "--split"], true);
+        assert_eq!(out.status.code(), Some(20), "{split}: {}", stderr(&out));
+        assert!(!split.contains("app.js") || stderr(&out).contains("names app.js, which it didn't write"), "{}", stderr(&out));
+        assert!(sb.proj().join("app.wasm").is_file(), "{split}: cargo's file is still there");
+        sb.nothing_left_behind();
+    }
+}
+
+#[test]
+fn a_final_manifest_that_names_a_file_rune_did_not_write_is_exit_20() {
+    let sb = Sandbox::new("rune-final-missing");
+    sb.good_cargo().good_bindgen().rune(
+        "rune 0.0.1 (85ff08c8e227)",
+        r#"manifest() { echo "{\"main\":{\"file\":\"main.wasm\"},\"chunks\":[$1]}" > split-manifest.json; }
+if [ "$2" = --finalize-manifest ]; then cd "$3" && manifest '{"file":"gone.wasm"}'
+else /bin/mkdir "$4" && /bin/cp "$2" "$4/main.wasm" && cd "$4" && manifest ''; fi"#,
+    );
+    let out = sb.run(&["build", "-p", "app", "--out", "web", "--split"], true);
+    assert_eq!(out.status.code(), Some(20), "{}", stderr(&out));
+    assert!(stderr(&out).contains("names gone.wasm, which it didn't write"), "{}", stderr(&out));
+    sb.nothing_left_behind();
+}
+
+#[test]
+fn a_budget_can_limit_the_split_manifest() {
+    let sb = Sandbox::new("split-budget");
+    sb.good_cargo().good_bindgen().good_rune();
+    for (raw, code) in [(300_000, 0), (1, 16)] {
+        budget(&sb, "split-manifest.json", raw);
+        let out = sb.run(&["build", "-p", "app", "--out", "web", "--split", "--budget", "budget.json"], true);
+        assert_eq!(out.status.code(), Some(code), "{raw}: {}", stderr(&out));
+    }
+}
+
+#[test]
+fn a_split_build_names_snippet_folders_by_content_everywhere() {
+    let sb = Sandbox::new("split-snippets");
+    let build = |text: &str| {
+        sb.good_cargo().good_rune().fake(
+            "wasm-bindgen",
+            &format!(
+                "if [ \"$1\" = --version ]; then echo 'wasm-bindgen 0.2.129'; exit 0; fi
+while [ $# -gt 1 ]; do case \"$1\" in --out-dir) dir=$2;; esac; shift; done; cd \"$dir\"; mkdir -p snippets/c-0123456789abcdef
+printf '{text}' > snippets/c-0123456789abcdef/x.js
+echo \"import {{ x }} from './snippets/c-0123456789abcdef/x.js';\" > app.js; cp app.js app.d.ts
+printf '\\0asm\\001\\0\\0\\0\\002\\045./snippets/c-0123456789abcdef/x.js000' > app_bg.wasm"
+            ),
+        );
+        let out = sb.run(&["build", "-p", "app", "--out", "web", "--split"], true);
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+        let [folder] = bundle(&sb.out_dir().join("snippets")).try_into().expect("one folder");
+        for file in ["app.js", "app.d.ts", "app_bg.wasm"] {
+            let bytes = fs::read(sb.out_dir().join(file)).expect("read");
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(text.contains(&format!("./snippets/{folder}/x.js")) && !text.contains("0123456789abcdef"), "{file}: {text}");
+        }
+        assert!(sb.out_dir().join("snippets").join(&folder).join("x.js.br").is_file());
+        folder
+    };
+    let one = build("one");
+    assert_eq!(build("one"), one);
+    assert_ne!(build("two"), one);
+}
+
 // The boot check. The tests that load a page need the pinned browser on `PATH`, and fail without it: CI installs it.
 
 const BROWSER: &str = "chrome-headless-shell";
@@ -1259,6 +1486,69 @@ fn a_machine_without_webgpu_is_reported_or_exit_27_when_it_was_asked_for() {
     assert_eq!(out.status.code(), Some(27), "{}", stderr(&out));
 }
 
+/// Takes a program with a fragment shader that is not GLSL.
+const BAD_PROGRAM: &str = "const bad = gl.createProgram();
+for (const [type, source] of [[gl.VERTEX_SHADER, 'void main() { gl_Position = vec4(0); }'], [gl.FRAGMENT_SHADER, 'not GLSL']]) {
+  const shader = gl.createShader(type);
+  gl.shaderSource(shader, '#version 300 es\\n' + source); gl.compileShader(shader); gl.attachShader(bad, shader);
+}
+gl.linkProgram(bad); gl.useProgram(null); gl.useProgram(bad);";
+
+/// A page that draws a triangle with WebGPU: `shader` is its WGSL, and `before` runs right before the submit.
+fn webgpu_page(shader: &str, before: &str) -> String {
+    format!(
+        "<!doctype html><canvas></canvas><script type=\"module\">
+const device = await (await navigator.gpu.requestAdapter()).requestDevice();
+const context = document.querySelector('canvas').getContext('webgpu');
+const format = navigator.gpu.getPreferredCanvasFormat();
+context.configure({{ device, format }});
+const module = device.createShaderModule({{ code: `{shader}` }});
+const pipeline = device.createRenderPipeline({{ layout: 'auto', vertex: {{ module }}, fragment: {{ module, targets: [{{ format }}] }} }});
+const encoder = device.createCommandEncoder();
+const view = context.getCurrentTexture().createView();
+const pass = encoder.beginRenderPass({{ colorAttachments: [{{ view, loadOp: 'clear', storeOp: 'store' }}] }});
+pass.setPipeline(pipeline); pass.draw(3); pass.end();
+const commands = encoder.finish();
+{before}
+device.queue.submit([commands]);
+</script>"
+    )
+}
+
+const WGSL: &str = "@vertex fn v(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f { return vec4f(f32(i % 2), f32(i / 2), 0, 1); }
+@fragment fn f() -> @location(0) vec4f { return vec4f(1); }";
+
+#[test]
+fn a_submit_webgpu_refuses_is_no_first_frame_and_the_app_is_told_of_it() {
+    let check = |folder: &str, shader: &str, before: &str, code: i32, says: &str| {
+        let out = boot(&Sandbox::new(folder), &webgpu_page(shader, before), &["--gpu", "webgpu", "--timeout", "3"]);
+        assert_eq!(out.status.code(), Some(code), "{folder}: {}", stderr(&out));
+        assert!(stderr(&out).contains(says), "{folder}: {}", stderr(&out));
+    };
+    // Set after everything before the submit has told its own errors.
+    let told = "device.pushErrorScope('validation'); await device.popErrorScope(); await new Promise((r) => setTimeout(r, 100));
+let n = 0; device.onuncapturederror = (e) => { e.preventDefault(); console.error(`told ${++n}`); };";
+    std::thread::scope(|s| {
+        s.spawn(|| check("boot-webgpu-draws", WGSL, "", 0, ""));
+        s.spawn(|| check("boot-webgpu-refused", "not WGSL", "", 26, "WebGPU refused a submit"));
+        s.spawn(|| check("boot-webgpu-told", "not WGSL", told, 26, "told 1"));
+        s.spawn(|| check("boot-webgpu-lost", WGSL, "device.destroy();", 26, "no first frame"));
+    });
+}
+
+#[test]
+fn the_apps_own_get_error_still_has_the_errors_from_before_and_of_its_draws() {
+    let sb = Sandbox::new("boot-get-error");
+    // An error from before the draw doesn't make the draw a refused one, and each error is told once.
+    let page = webgl_page(
+        "gl.enable(1); gl.drawElements(gl.TRIANGLES, 3, gl.UNSIGNED_SHORT, 0); draw();
+const errors = [gl.getError(), gl.getError(), gl.getError()].sort().join();
+if (errors !== [0, gl.INVALID_ENUM, gl.INVALID_OPERATION].join()) throw new Error(`got ${errors}`);",
+    );
+    let out = boot(&sb, &page, &["--gpu", "webgl2"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+}
+
 #[test]
 fn a_page_without_a_first_frame_is_exit_26_and_says_what_it_can() {
     let check = |folder: &str, script: &str| {
@@ -1274,6 +1564,9 @@ fn a_page_without_a_first_frame_is_exit_26_and_says_what_it_can() {
         s.spawn(|| check("boot-nothing", ""));
         s.spawn(|| check("boot-clear-alone", "gl.clear(gl.COLOR_BUFFER_BIT);"));
         s.spawn(|| check("boot-not-on-the-canvas", "gl.bindFramebuffer(gl.FRAMEBUFFER, gl.createFramebuffer()); draw();"));
+        // Without a program that linked, and with one but without the buffer the draw reads.
+        s.spawn(|| check("boot-shader-refused", &format!("{BAD_PROGRAM} draw();")));
+        s.spawn(|| check("boot-draw-refused", "gl.drawElements(gl.TRIANGLES, 3, gl.UNSIGNED_SHORT, 0);"));
         s.spawn(|| check("boot-canvas-not-in-the-page", "gl.canvas.remove(); draw();"));
         s.spawn(|| check("boot-endless-loop", "draw(); for (;;);"));
     });
@@ -1324,6 +1617,13 @@ fn a_browser_that_ends_early_is_exit_23_with_what_it_said() {
     let out = boot(&sb, "", &[]);
     assert_eq!(out.status.code(), Some(23), "{}", stderr(&out));
     assert!(stderr(&out).contains("libnss3.so: cannot open"), "{}", stderr(&out));
+
+    // A real one without a library doesn't get as far as its version. It is not another version.
+    sb.fake(BROWSER, "echo 'libnss3.so: cannot open' >&2; exit 127");
+    let out = boot(&sb, "", &[]);
+    assert_eq!(out.status.code(), Some(23), "{}", stderr(&out));
+    assert!(stderr(&out).contains("libnss3.so: cannot open"), "{}", stderr(&out));
+    assert!(!stderr(&out).contains("https://"), "advice to install it again: {}", stderr(&out));
 }
 
 #[test]
