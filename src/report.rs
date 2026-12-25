@@ -1,4 +1,4 @@
-//! What a build says: each step's time, and raw and compressed bytes per file, as text or JSON.
+//! What a build or a boot check says: each step's time, and a build's raw and compressed bytes per file, as text or JSON.
 
 use std::fmt::Write as _;
 use std::path::PathBuf;
@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 
 use crate::budget::Within;
 use crate::compress::Sized;
+use crate::tools;
 
 pub(crate) struct Step {
     pub(crate) name: &'static str,
@@ -51,15 +52,64 @@ fn secs(d: Duration) -> String {
     format!("{:.2} s", d.as_secs_f64())
 }
 
+/// The table of `steps`, one line each.
+fn steps_text(steps: &[Step]) -> String {
+    let mut s = "\nstep          time      note\n".to_string();
+    for step in steps {
+        let time = step.time.map_or_else(|| "skipped".to_string(), secs);
+        let _ = writeln!(s, "{:<13} {:<9} {}", step.name, time, step.note);
+    }
+    s
+}
+
+fn steps_json(steps: &[Step]) -> Vec<Value> {
+    steps
+        .iter()
+        .map(|s| json!({ "name": s.name, "ran": s.time.is_some(), "seconds": s.time.map(|t| t.as_secs_f64()), "note": s.note }))
+        .collect()
+}
+
+/// A bundle that started.
+pub(crate) struct Booted {
+    pub(crate) out: PathBuf,
+    /// Whether the page is the bundle's `index.html`, not the tool's.
+    pub(crate) own_page: bool,
+    /// The time each path had for its first frame.
+    pub(crate) limit: Duration,
+    /// Of the whole check.
+    pub(crate) time: Duration,
+    pub(crate) steps: Vec<Step>,
+}
+
+impl Booted {
+    pub(crate) fn text(&self) -> String {
+        let page = if self.own_page { "its index.html" } else { "a page of this tool's, as it has no index.html" };
+        format!(
+            "booted {} with {page}\n{}\nthe check took {}; the limit for a first frame is {} s\n",
+            self.out.display(),
+            steps_text(&self.steps),
+            secs(self.time),
+            self.limit.as_secs()
+        )
+    }
+
+    pub(crate) fn json(&self) -> Value {
+        json!({
+            "out": self.out.display().to_string(),
+            "own_page": self.own_page,
+            "browser": tools::BROWSER_VERSION,
+            "limit_seconds": self.limit.as_secs(),
+            "seconds": self.time.as_secs_f64(),
+            "steps": steps_json(&self.steps),
+        })
+    }
+}
+
 impl Report {
     pub(crate) fn text(&self) -> String {
         let mut s = String::new();
         let _ = writeln!(s, "built {} ({}) into {}", self.package, self.profile, self.out.display());
-        let _ = writeln!(s, "\nstep          time      note");
-        for step in &self.steps {
-            let time = step.time.map_or_else(|| "skipped".to_string(), secs);
-            let _ = writeln!(s, "{:<13} {:<9} {}", step.name, time, step.note);
-        }
+        s.push_str(&steps_text(&self.steps));
         let _ = writeln!(s, "\nfile                              raw B          gzip B        brotli B");
         for f in &self.files {
             let _ = writeln!(
@@ -82,11 +132,6 @@ impl Report {
     }
 
     pub(crate) fn json(&self) -> Value {
-        let steps: Vec<Value> = self
-            .steps
-            .iter()
-            .map(|s| json!({ "name": s.name, "ran": s.time.is_some(), "seconds": s.time.map(|t| t.as_secs_f64()), "note": s.note }))
-            .collect();
         let files: Vec<Value> = self
             .files
             .iter()
@@ -115,7 +160,7 @@ impl Report {
             "wasm_bindgen": self.bindgen_version,
             "module_bytes_before_wasm_opt": self.module_before_opt,
             "module_bytes_after_wasm_opt": self.module_after_opt,
-            "steps": steps,
+            "steps": steps_json(&self.steps),
             "files": files,
             "budget": budget,
         })

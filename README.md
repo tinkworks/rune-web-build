@@ -3,8 +3,8 @@
 Builds a Rune app for the browser, checks its size against a budget, and checks that it starts.
 
 **Status:** `build` works: it compiles a package for the browser, runs `wasm-bindgen`, optionally `wasm-opt` and Rune's
-`rune split`, writes gzip and Brotli copies, and checks a size budget. The boot check and the reuse key are not built yet; the plan is in
-[AGENTS.md](AGENTS.md).
+`rune split`, writes gzip and Brotli copies, and checks a size budget. `boot` works: it starts a bundle in a headless
+browser and waits for the first frame. The reuse key is not built yet; the plan is in [AGENTS.md](AGENTS.md).
 
 ## What it will answer
 
@@ -148,6 +148,33 @@ rune-web-build build -p mek-app --out target/web --json |
   second late), and looks afterwards whether another build took the folder (exit 14).
 - `--out` can't end in `.partial` (exit 2).
 
+## Boot check
+
+```bash
+rune-web-build boot target/web --json
+```
+
+It serves the folder on this machine only, loads it in a headless Chromium, and passes when the app has drawn a first frame. The
+report has the time of the whole check, of the browser's start, and from loading the page to the first frame.
+
+- **The page** is the bundle's `index.html`. Without one it is an empty page of the tool's that starts the one `NAME.js` with a
+  `NAME_bg.wasm` there is, as `build` writes them. An app that needs more of its page, such as a canvas with an id or a loader, needs an `index.html`.
+- **The paths**: first WebGL2, in a browser that has no `navigator.gpu`. Then WebGPU, if the browser finds an adapter on this
+  machine; if not, the report says it did not run. The report also says when the app drew with WebGL2 there. `--gpu webgl2` or
+  `--gpu webgpu` tries only that one, which a bundle built for one of them needs. With `--gpu webgpu`, no adapter is exit 27 and a
+  frame drawn with WebGL2 is exit 26. WebGL2 is always drawn in software, and so is WebGPU on Linux.
+- **A first frame** is a draw or blit to a canvas in the page. Clearing alone, drawing to a framebuffer of the app's own, or to a
+  canvas that is not in the page is none, and neither is a draw the browser refuses (a shader that doesn't compile), a 2D canvas or
+  one drawn from a worker. What the frame looks like is not judged.
+- **It fails** with exit 25 on a panic message in the console, on an error or rejected promise nothing caught, and when the page
+  crashes; with exit 26 when there is no frame within `--timeout` seconds (30 by default, for each path). The message has the
+  console's errors and the files that were asked for and are not in the bundle.
+- **The network** is cut off: the page reaches only this machine, `127.0.0.1`.
+- **The browser** is `chrome-headless-shell` on `PATH`, at exactly the version in `src/tools.rs`. The tool never downloads it: a
+  missing or other version is an error with the archive's address and SHA-256. The tool checks the version, not the SHA-256: that is
+  for whoever downloads it, as `ci.yml` does. It runs without Chromium's sandbox, which root and many containers don't allow, so
+  boot only what you would also run.
+
 ## Exit codes
 
 | Code | Means |
@@ -164,7 +191,7 @@ rune-web-build build -p mek-app --out target/web --json |
 | 10 | `--opt` asked for and `wasm-opt` is not on `PATH` |
 | 11 | `wasm-opt` is not the accepted release |
 | 12 | `wasm-opt` failed |
-| 13 | Reading or writing the bundle failed, an earlier one can't be removed, there was nothing to compress, or a compression thread panicked |
+| 13 | Reading, writing or serving the bundle failed, an earlier one can't be removed, there was nothing to compress, or a compression thread panicked |
 | 14 | `--out` or `<out>.partial` is something this tool didn't write: nothing was changed. Or one of them was moved, removed or replaced during the build: there is no bundle of this build, and what is there now was left |
 | 15 | Another build, or a program it started, is writing to the same `--out`; nothing was changed |
 | 16 | A file of the bundle is larger than its limit in `--budget`; the message names the file, the limit and the growth |
@@ -172,6 +199,13 @@ rune-web-build build -p mek-app --out target/web --json |
 | 18 | `--split` asked for and `rune` is not on `PATH` |
 | 19 | `rune` is not of the revision in `Cargo.lock`, or `Cargo.lock` has no Rune, several, or one without a revision |
 | 20 | `rune split` failed, or wrote files or a manifest that can't be used |
+| 21 | `chrome-headless-shell` is not on `PATH` |
+| 22 | `chrome-headless-shell` is not the accepted version |
+| 23 | The browser could not be started, ended early or did not answer |
+| 24 | `boot` was given no bundle, or one without an `index.html` that has no app or several |
+| 25 | The app panicked, threw an error nothing caught, or its page crashed |
+| 26 | No first frame within the time limit, or with `--gpu webgpu` one that WebGPU didn't draw |
+| 27 | `--gpu webgpu` and the browser finds no WebGPU adapter |
 | other | cargo's own exit code when `cargo build` fails (101 for a compile error), kept as it is |
 
 ## Measured

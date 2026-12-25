@@ -49,7 +49,10 @@ gh workflow run ci.yml -f job=rust -f ref=<full sha> -f test='test(=name)'
   `tests/cli.rs` has only a fake `rune`; that the real one gives `web-build.sh`'s chunks was compared by hand (README, "Measured").
 - `tests/fixtures/hello`: the crate `tests/cli.rs` really builds for wasm; CI installs `wasm-bindgen` (its version is in the
   fixture's lockfile and `ci.yml`) and `wasm-opt` (release and SHA-256 in `ci.yml`) for it; `node`, which the runner has, judges whether the optimized
-  module is valid. Without them two tests fail.
+  module is valid. Without them two tests fail. Its feature `panics` makes it panic at start.
+- `src/boot.rs`: the boot check, and what counts as a failed start. `src/frame.js`: runs in the page and tells the first frame.
+  `src/browser.rs`: the browser's process and pipe. `src/serve.rs`: the bundle over HTTP. The browser's version and SHA-256 are in
+  `src/tools.rs` and `ci.yml` (repo-rules compares them); without it on `PATH` the boot tests fail.
 - `tests/cli.rs`: runs the built binary.
 - `mek/pull-request.js`: what [mek](https://github.com/tinkworks/mek) checks on a pull request, beside `ci.yml`.
 
@@ -60,7 +63,7 @@ From tinkworks/mek#463, in this order:
 1. Done: `build` compiles for `wasm32-unknown-unknown` and runs the `wasm-bindgen` version in the lockfile.
 2. Done: optional `wasm-opt` (release 126), then gzip and brotli side by side, each step's time in the report.
 3. Done: `--budget`, a checked-in file with raw and compressed bytes. Over it fails and names the growth.
-4. The boot check: a pinned headless browser, and a failure on a panic or no first frame within a time limit.
+4. Done: `boot`: a pinned headless browser, and a failure on a panic or no first frame within a time limit.
 5. A key over everything the build reads, so an unchanged build answers from the earlier bundle. A property test changes
    each input and expects a new key; a recorded build lists the files that were really opened.
 6. Measured once for steps 1 and 2, and for `--split` (README, "Measured"). Still from Rune's script: the loaders, the page and
