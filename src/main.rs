@@ -35,7 +35,8 @@ enum Command {
     /// is an error that says what to install.
     ///
     /// The bundle is written to the folder `<out>.partial` and renamed. A build first takes that folder, then
-    /// removes the earlier bundle, so one that fails after that leaves no bundle. If another build has the
+    /// removes the earlier bundle, so one that fails after that leaves no bundle. If it finds that it can't remove
+    /// all of the earlier bundle, it removes nothing of it and stops. If another build has the
     /// folder, or if it or `<out>` is something this tool did not write, the build stops and changes nothing; in
     /// the second case an earlier bundle is still there. If the folder is moved, removed or replaced during the
     /// build, the build stops and leaves what is there now. No other path beside `<out>` is used.

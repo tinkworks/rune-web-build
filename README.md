@@ -70,6 +70,10 @@ rune-web-build build -p mek-app --out target/web --json
 - Anything else at either path when the build starts is kept as it is, whatever it is: exit 14, or 13 if the tool can't read
   it. Nothing has been changed then, so **an earlier bundle in `<out>` is still there** and is not from this build; when
   `<out>.partial` is the problem, the message says so.
+- Before it removes an earlier bundle, the build tries in each of its folders whether files can be removed there (it makes and
+  removes a `.rune-web-build.probe` file). If one is read-only, that is exit 13, the message names the folder, and the earlier bundle is
+  still there, whole. What that doesn't find, such as a single file the system protects, is exit 13 with part of the bundle gone;
+  its `.rune-web-build` file goes last, so the next build still knows it as its own.
 - While one build has `<out>.partial`, a second one to the same `--out` stops with exit 15 and changes nothing. The lock is on
   the `.building` file inside that folder, so it holds however the path is written, also through a linked parent folder. It
   holds only as long as that file is there: if somebody removes or moves the folder, another build can start. The first
@@ -80,9 +84,12 @@ rune-web-build build -p mek-app --out target/web --json
 - The look and what follows it are two steps, so a swap in the short time between them is not always caught. Deleting never
   follows a link put at the folder's path. But a folder swapped in right before the last rename is published (the build looks again and
   then fails with exit 14), and `wasm-bindgen` or `wasm-opt` can write into a folder that is swapped in while it
-  runs (the build stops after it). Don't move or remove `<out>.partial` while a build runs.
+  runs (the build stops after it). If that folder is a second build's, started after `<out>.partial` was removed, the second build
+  can't tell the first one's files from its own: it can publish them, with exit 0. Don't move or remove `<out>.partial` while a build runs.
 - A killed build doesn't block the next one, which clears what it left. If the `wasm-bindgen` or `wasm-opt` it had started is
   still running, the folder stays locked until that ends.
+- `--out` can be on a network file system that has file locks. Tried on Linux with one, sshfs 3.7.3, its client and server on one machine
+  (2026-12-25); not with NFS or SMB. Two machines that share a folder are kept apart only if its locks reach both.
 - `--out` can't end in `.partial` (exit 2).
 
 ## Exit codes
@@ -101,7 +108,7 @@ rune-web-build build -p mek-app --out target/web --json
 | 10 | `--opt` asked for and `wasm-opt` is not on `PATH` |
 | 11 | `wasm-opt` is not the accepted release |
 | 12 | `wasm-opt` failed |
-| 13 | Reading or writing the bundle failed, or there was nothing to compress |
+| 13 | Reading or writing the bundle failed, an earlier one can't be removed, there was nothing to compress, or a compression thread panicked |
 | 14 | `--out` or `<out>.partial` is something this tool didn't write: nothing was changed. Or one of them was moved, removed or replaced during the build: there is no bundle of this build, and what is there now was left |
 | 15 | Another build, or a program it started, is writing to the same `--out`; nothing was changed |
 | other | cargo's own exit code when `cargo build` fails (101 for a compile error), kept as it is |
