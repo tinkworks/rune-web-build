@@ -159,7 +159,8 @@ Good to know:
 - Before it removes an earlier bundle, the build tries in each of its folders whether files can be removed there (it makes and
   removes a `.rune-web-build.probe` file). If one is read-only, that is exit 13, the message names the folder, and the earlier bundle is
   still there, whole. What that doesn't find, such as a single file the system protects, is exit 13 with part of the bundle gone;
-  its `.rune-web-build` file goes last, so the next build still knows it as its own.
+  its `.rune-web-build` file goes last, so the next build still knows it as its own. A folder where files can be made but not
+  removed (an append-only one) keeps the probe file, and the message says so.
 - While one build has `<out>.partial`, a second one to the same `--out` stops with exit 15 and changes nothing. The lock is on
   the `.building` file inside that folder, so it holds however the path is written, also through a linked parent folder. It
   holds only as long as that file is there: if somebody removes or moves the folder, another build can start. The first
@@ -174,8 +175,11 @@ Good to know:
   can't tell the first one's files from its own: it can publish them, with exit 0. Don't move or remove `<out>.partial` while a build runs.
 - A killed build doesn't block the next one, which clears what it left. If the `wasm-bindgen` or `wasm-opt` it had started is
   still running, the folder stays locked until that ends.
-- `--out` can be on a network file system that has file locks. Tried on Linux with one, sshfs 3.7.3, its client and server on one machine
-  (2026-12-25); not with NFS or SMB. Two machines that share a folder are kept apart only if its locks reach both.
+- `--out` can be on a network file system that has file locks. Tried on Linux, each with client and server on one machine
+  (2026-12-25): sshfs 3.7.3, and in a VM with Linux 6.8 NFS 3, NFS 4.2 and SMB 3.1.1 (Samba 4.19). Two machines that share a
+  folder are kept apart only if its locks reach both. On NFS, `<out>.partial` can't be removed while a build runs. SMB renames
+  no folder with an open file in it, so there the build lets go of its lock for the last rename, tries it for up to 2 seconds (Linux closes a file there up to a
+  second late), and looks afterwards whether another build took the folder (exit 14).
 - `--out` can't end in `.partial` (exit 2).
 
 ## Exit codes
