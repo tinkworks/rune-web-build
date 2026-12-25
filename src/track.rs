@@ -54,9 +54,9 @@ fn variables_in(notes: &str) -> impl Iterator<Item = String> {
     notes.lines().filter_map(|l| l.strip_prefix("# env-dep:")).map(|l| l.split('=').next().unwrap_or(l).to_string())
 }
 
-/// The values a build script printed for `key`.
+/// The values a build script printed for `key`. Cargo ignores spaces around a line.
 fn said<'a>(output: &'a str, key: &str) -> impl Iterator<Item = &'a str> {
-    output.lines().filter_map(move |l| l.strip_prefix("cargo:")?.trim_start_matches(':').strip_prefix(key)?.strip_prefix('='))
+    output.lines().filter_map(move |l| l.trim().strip_prefix("cargo:")?.trim_start_matches(':').strip_prefix(key)?.strip_prefix('='))
 }
 
 /// `path` without `.` and `..`, by its text alone: it need not be there.
@@ -278,6 +278,10 @@ mod tests {
         let output = "cargo::rerun-if-changed=a\ncargo:rerun-if-changed=b=c\nrerun-if-changed=d\ncargo::rerun-if-env-changed=E\n";
         assert_eq!(said(output, "rerun-if-changed").collect::<Vec<_>>(), ["a", "b=c"]);
         assert_eq!(said(output, "rerun-if-env-changed").collect::<Vec<_>>(), ["E"]);
+
+        let spaced = "  cargo::rerun-if-changed=a b\n\tcargo:rerun-if-env-changed=E\ncargo::rerun-if-env-changed=F \r\n";
+        assert_eq!(said(spaced, "rerun-if-changed").collect::<Vec<_>>(), ["a b"]);
+        assert_eq!(said(spaced, "rerun-if-env-changed").collect::<Vec<_>>(), ["E", "F"]);
     }
 
     #[test]
