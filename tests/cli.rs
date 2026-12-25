@@ -1066,7 +1066,7 @@ fn an_earlier_bundle_with_a_read_only_folder_is_exit_13_and_whole() {
         let after = describe(&sb.out_dir());
         chmod(0o755);
         assert_eq!(out.status.code(), Some(13), "{folder:?}: {}", stderr(&out));
-        assert!(stderr(&out).contains(folder) && stderr(&out).contains("Nothing was changed"), "{folder:?}: {}", stderr(&out));
+        assert!(stderr(&out).contains(folder) && stderr(&out).contains("Nothing was removed"), "{folder:?}: {}", stderr(&out));
         assert_eq!(after, before, "{folder:?}: the earlier bundle is as it was");
         assert_eq!(beside(&sb), ["web"], "{folder:?}");
 
@@ -1074,6 +1074,24 @@ fn an_earlier_bundle_with_a_read_only_folder_is_exit_13_and_whole() {
         assert_eq!(next.status.code(), Some(0), "{folder:?}, writable again: {}", stderr(&next));
         assert!(!sb.out_dir().join("snippets").exists(), "{folder:?}: nothing of it is in the new bundle");
     }
+}
+
+#[test]
+fn a_finished_folder_that_cannot_be_renamed_is_exit_13_and_the_next_build_takes_it() {
+    let sb = Sandbox::new("no-rename");
+    sb.good_cargo().good_bindgen();
+    let bindgen = fs::read_to_string(sb.root.join("bin/wasm-bindgen")).expect("read fake");
+    sb.fake("wasm-bindgen", &format!("{bindgen}\nchmod 555 ."));
+    let out = sb.run(&["build", "-p", "app", "--out", "web"], true);
+    fs::set_permissions(sb.proj(), fs::Permissions::from_mode(0o755)).expect("chmod back");
+    assert_eq!(out.status.code(), Some(13), "{}", stderr(&out));
+    assert!(stderr(&out).contains("cannot rename to"), "{}", stderr(&out));
+    assert!(!sb.out_dir().exists() && fs::read_dir(sb.partial()).expect("still there").next().is_none(), "emptied, so not locked out");
+
+    sb.good_bindgen();
+    let next = sb.run(&["build", "-p", "app", "--out", "web"], true);
+    assert_eq!(next.status.code(), Some(0), "{}", stderr(&next));
+    assert_eq!(beside(&sb), ["web"]);
 }
 
 #[test]
