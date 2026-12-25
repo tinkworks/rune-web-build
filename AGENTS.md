@@ -47,9 +47,14 @@ gh workflow run ci.yml -f job=rust -f ref=<full sha> -f test='test(=name)'
 - `src/split.rs`: `--split`, Rune's `rune split` around `wasm-bindgen`, and the manifest, written after the copies whose sizes it has.
   `src/snippets.rs`: the names of `wasm-bindgen`'s snippet folders in a split build.
   `tests/cli.rs` has only a fake `rune`; that the real one gives `web-build.sh`'s chunks was compared by hand (README, "Measured").
+- `src/key.rs`: what a build reads, as names and SHA-256s, known before cargo runs. `src/track.rs`: the rest, from the notes cargo and
+  rustc leave. `src/reuse.rs`: the record in the bundle, and whether the earlier bundle is the answer. Whatever can't be told is
+  a build that is not reused. A new flag has to be put in or out of the key in `ask` (`src/main.rs`), or it doesn't compile.
+- `tests/reuse.rs`: changes every input of a key, and audits a real build of `tests/fixtures/reach` with `strace` (Linux). A new kind of
+  input fails there until `change` has a case for it.
 - `tests/fixtures/hello`: the crate `tests/cli.rs` really builds for wasm; CI installs `wasm-bindgen` (its version is in the
-  fixture's lockfile and `ci.yml`) and `wasm-opt` (release and SHA-256 in `ci.yml`) for it; `node`, which the runner has, judges whether the optimized
-  module is valid. Without them two tests fail.
+  fixture's lockfile and `ci.yml`), `strace` and `wasm-opt` (release and SHA-256 in `ci.yml`) for it; `node`, which the runner has, judges whether the optimized
+  module is valid. Without them three tests fail.
 - `tests/cli.rs`: runs the built binary.
 - `mek/pull-request.js`: what [mek](https://github.com/tinkworks/mek) checks on a pull request, beside `ci.yml`.
 
@@ -61,7 +66,8 @@ From tinkworks/mek#463, in this order:
 2. Done: optional `wasm-opt` (release 126), then gzip and brotli side by side, each step's time in the report.
 3. Done: `--budget`, a checked-in file with raw and compressed bytes. Over it fails and names the growth.
 4. The boot check: a pinned headless browser, and a failure on a panic or no first frame within a time limit.
-5. A key over everything the build reads, so an unchanged build answers from the earlier bundle. A property test changes
-   each input and expects a new key; a recorded build lists the files that were really opened.
+5. Done: a key over everything the build reads, so an unchanged build answers from the earlier bundle. A property test changes
+   each input and expects a new key; a recorded build lists the files that were really opened. Left: that list for `--split`, which
+   needs the real `rune`.
 6. Measured once for steps 1 and 2, and for `--split` (README, "Measured"). Still from Rune's script: the loaders, the page and
    the side assets (#11). Then `webBuild()` and `webBoot()` in mek, then releases.

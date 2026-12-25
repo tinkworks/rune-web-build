@@ -11,6 +11,7 @@ use serde_json::Value;
 use crate::bundle::Staging;
 use crate::failure::{Code, Failure};
 use crate::split;
+use crate::track;
 
 pub(crate) const TARGET: &str = "wasm32-unknown-unknown";
 
@@ -42,7 +43,7 @@ pub(crate) fn lockfile() -> Result<PathBuf, Failure> {
 /// The name, and the version if there is one, in a package as cargo writes it or takes it with `-p`: `app`,
 /// `app@0.1.0`, `app:0.1.0`, `path+file:///w/app#0.1.0` (the folder's name, when the package is named like its
 /// folder), `registry+https://host/index#serde@1.0.0`, or the old `app 0.1.0 (path+file:///w/app)`.
-fn name_and_version(package: &str) -> (&str, Option<&str>) {
+pub(crate) fn name_and_version(package: &str) -> (&str, Option<&str>) {
     if let Some((old, _)) = package.split_once(" (") {
         return old.split_once(' ').map_or((old, None), |(name, version)| (name, Some(version)));
     }
@@ -59,7 +60,7 @@ fn name_and_version(package: &str) -> (&str, Option<&str>) {
 }
 
 /// Whether cargo's `package_id` is the package `asked` for with `-p`. Cargo takes the first part of a version too.
-fn is_package(id: &str, asked: &str) -> bool {
+pub(crate) fn is_package(id: &str, asked: &str) -> bool {
     let ((name, version), (want, want_version)) = (name_and_version(id), name_and_version(asked));
     name == want
         && want_version.is_none_or(|want| {
@@ -92,8 +93,9 @@ fn wasm_artifacts(line: &str, package: &str, bin: Option<&str>) -> Vec<PathBuf> 
         .collect()
 }
 
-/// Runs cargo with its output shown and `--locked`. Returns the wasm file it reports having built.
-pub(crate) fn cargo(c: &Compile) -> Result<PathBuf, Failure> {
+/// Runs cargo with its output shown and `--locked`. Returns the wasm file it reports having built, and its messages
+/// about what it built.
+pub(crate) fn cargo(c: &Compile) -> Result<(PathBuf, Vec<Value>), Failure> {
     let mut cmd = Command::new("cargo");
     cmd.args(["build", "--locked", "--target", TARGET, "-p", c.package, "--message-format", "json-render-diagnostics"]);
     if c.profile == "release" {
@@ -121,11 +123,12 @@ pub(crate) fn cargo(c: &Compile) -> Result<PathBuf, Failure> {
         .stdout(Stdio::piped())
         .spawn()
         .map_err(|e| Failure::new(Code::CargoNotRun, format!("cannot run cargo: {e}")))?;
-    let mut wasm = Vec::new();
+    let (mut wasm, mut messages) = (Vec::new(), Vec::new());
     if let Some(stdout) = child.stdout.take() {
         for line in BufReader::new(stdout).lines() {
             let line = line.map_err(|e| Failure::new(Code::CargoNotRun, format!("cannot read cargo's output: {e}")))?;
             wasm.extend(wasm_artifacts(&line, c.package, c.bin));
+            messages.extend(track::message(&line));
         }
     }
     let status = child.wait().map_err(|e| Failure::new(Code::CargoNotRun, format!("cannot wait for cargo: {e}")))?;
@@ -140,7 +143,7 @@ pub(crate) fn cargo(c: &Compile) -> Result<PathBuf, Failure> {
     wasm.sort();
     wasm.dedup();
     match wasm.as_slice() {
-        [one] if one.is_file() => Ok(one.clone()),
+        [one] if one.is_file() => Ok((one.clone(), messages)),
         [one] => Err(Failure::new(Code::NoWasm, format!("cargo reported {} and there is no such file", one.display()))),
         [] => Err(Failure::new(
             Code::NoWasm,

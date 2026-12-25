@@ -1,0 +1,400 @@
+//! The key of a build: a SHA-256 of each thing the build reads, by name. Two builds with the same names and hashes
+//! give the same bundle, so the earlier one is the answer ([`crate::reuse`]).
+//!
+//! It is read before cargo starts and holds:
+//!
+//! - every file in the folder of each path package that the package reaches ([`walk`] says which folders inside are
+//!   left out), the manifests of the workspace, and `Cargo.lock`, which pins every other package by checksum or commit;
+//! - cargo's config files, the toolchain file, and each file that one of them or a variable names;
+//! - what `cargo -vV` and `rustc -vV` say, and for `wasm-bindgen`, `wasm-opt`, `rune` and this tool the program's bytes;
+//! - the flags of this tool that change the bundle, and the variables that cargo, rustc and these programs read;
+//! - the system's release and its C compiler, which links build scripts and macros.
+//!
+//! What a package reads outside of that is known only once cargo ran: [`crate::track`]. The test
+//! `every_file_a_real_build_opens_is_in_the_key` holds this list against what a real build opens.
+//!
+//! Whatever can't be told is an error with the reason: such a build is made as usual and never reused.
+
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
+use std::env;
+use std::ffi::OsStr;
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+use crate::build::{TARGET, is_package};
+use crate::bundle;
+use crate::split::hex;
+
+/// The name of each input, and the SHA-256 of what it is.
+pub(crate) type Inputs = BTreeMap<String, String>;
+
+/// How the names start.
+pub(crate) const FILE: &str = "file ";
+pub(crate) const TREE: &str = "tree ";
+pub(crate) const VARIABLE: &str = "variable ";
+const LINK: &str = "link ";
+
+/// Variables with these at the start can change what cargo and the other programs write.
+const READ: [&str; 9] =
+    ["CARGO", "__CARGO", "RUSTC", "RUSTFLAGS", "RUSTUP_TOOLCHAIN", "WASM_BINDGEN_", "BINARYEN_", "RUNE_", "SOURCE_DATE_EPOCH"];
+/// These can't: they are how cargo prints, downloads and shares the machine. The registries' hold tokens.
+const NOT_READ: [&str; 8] = [
+    "CARGO_TERM_",
+    "CARGO_NET_",
+    "CARGO_HTTP_",
+    "CARGO_REGISTRY_",
+    "CARGO_REGISTRIES_",
+    "CARGO_LOG",
+    "CARGO_MAKEFLAGS",
+    "CARGO_BUILD_JOBS",
+];
+
+/// What the key is asked for.
+pub(crate) struct Ask<'a> {
+    pub(crate) package: &'a str,
+    /// Each flag of the build and its value.
+    pub(crate) flags: Vec<(&'static str, String)>,
+    /// The programs the build runs after cargo.
+    pub(crate) programs: Vec<&'static str>,
+}
+
+/// The inputs known before cargo runs, and where things are.
+pub(crate) struct Key {
+    pub(crate) inputs: Inputs,
+    pub(crate) workspace: PathBuf,
+    pub(crate) cargo_home: PathBuf,
+    /// The folder of each package, by its id.
+    pub(crate) packages: BTreeMap<String, PathBuf>,
+    /// Cargo's own output folders.
+    pub(crate) targets: Vec<PathBuf>,
+}
+
+pub(crate) fn sha256(bytes: impl AsRef<[u8]>) -> String {
+    hex(&Sha256::digest(bytes))
+}
+
+/// One hash of all `inputs`. Each part has its length before it, so no two lists read the same.
+pub(crate) fn digest<'a>(inputs: impl IntoIterator<Item = (&'a String, &'a String)>) -> String {
+    let mut all = Sha256::new();
+    for part in inputs.into_iter().flat_map(|(name, hash)| [name, hash]) {
+        all.update((part.len() as u64).to_le_bytes());
+        all.update(part);
+    }
+    hex(&all.finalize())
+}
+
+/// `path` as part of a name. Two paths must not get one name, so one that is no UTF-8 is an error.
+pub(crate) fn text(path: &Path) -> Result<&str, String> {
+    path.to_str().ok_or_else(|| format!("the path {} is not UTF-8", path.display()))
+}
+
+fn cannot(what: &Path, e: &std::io::Error) -> String {
+    format!("cannot read {}: {e}", what.display())
+}
+
+pub(crate) fn add_file(path: &Path, inputs: &mut Inputs) -> Result<(), String> {
+    let name = format!("{FILE}{}", text(path)?);
+    if let Entry::Vacant(new) = inputs.entry(name) {
+        new.insert(sha256(fs::read(path).map_err(|e| cannot(path, &e))?));
+    }
+    Ok(())
+}
+
+/// The value of the variable `name`; one that is not set differs from an empty one.
+pub(crate) fn add_variable(name: &str, inputs: &mut Inputs) {
+    let value = env::var_os(name).map_or_else(|| b"unset".to_vec(), |v| [b"=", v.as_encoded_bytes()].concat());
+    inputs.insert(format!("{VARIABLE}{name}"), sha256(value));
+}
+
+/// Adds every file under `dir`. Left out are folders that hold what a build writes (cargo's, and bundles of this
+/// tool), `.git`, and with `one_package` other packages inside this one, as cargo does; those the build reaches are
+/// added on their own. If a build does read a file in one of these, [`crate::track`] finds it.
+pub(crate) fn walk(dir: &Path, one_package: bool, targets: &[PathBuf], inputs: &mut Inputs) -> Result<(), String> {
+    for entry in fs::read_dir(dir).map_err(|e| cannot(dir, &e))? {
+        let entry = entry.map_err(|e| cannot(dir, &e))?;
+        let path = entry.path();
+        let kind = entry.file_type().map_err(|e| cannot(&path, &e))?;
+        if kind.is_symlink() {
+            let target = fs::read_link(&path).map_err(|e| cannot(&path, &e))?;
+            inputs.insert(format!("{LINK}{}", text(&path)?), sha256(target.as_os_str().as_encoded_bytes()));
+            if path.is_file() {
+                add_file(&path, inputs)?;
+            }
+        } else if kind.is_file() {
+            add_file(&path, inputs)?;
+        } else if kind.is_dir() {
+            let written = targets.contains(&path) || path.join("CACHEDIR.TAG").exists() || bundle::is_ours(&path);
+            let other = one_package && path.join("Cargo.toml").exists();
+            if !written && !other && entry.file_name() != ".git" {
+                walk(&path, one_package, targets, inputs)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The file a shell would run for `program`.
+fn on_path(program: &str) -> Option<PathBuf> {
+    env::split_paths(&env::var_os("PATH")?).map(|dir| dir.join(program)).find(|p| p.is_file())
+}
+
+/// What `program -vV` prints: its version, commit and host.
+fn version(program: &OsStr) -> Result<String, String> {
+    let name = program.display();
+    let out = Command::new(program).arg("-vV").stdin(Stdio::null()).output().map_err(|e| format!("{name} -vV could not run: {e}"))?;
+    let says = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if !out.status.success() || says.is_empty() {
+        return Err(format!("{name} -vV didn't say its version"));
+    }
+    if says.lines().next().is_some_and(|line| line.contains("-dev")) {
+        return Err(format!("{name} is a toolchain built from source, whose version doesn't tell what it is"));
+    }
+    Ok(says)
+}
+
+/// Adds each file that `words` name: a path from one of `bases`, or a program on `PATH`. So a wrapper, a linker or
+/// an included config file is in the key without a list of the settings that can name one.
+fn add_named<'a>(words: impl Iterator<Item = &'a str>, bases: &[&Path], inputs: &mut Inputs) -> Result<Vec<PathBuf>, String> {
+    let mut found = Vec::new();
+    for word in words.filter(|w| !w.is_empty()) {
+        let there: Vec<PathBuf> = bases.iter().map(|base| base.join(word)).filter(|p| p.is_file()).collect();
+        let program = if word.contains('/') { None } else { on_path(word) };
+        for path in there.into_iter().chain(program) {
+            add_file(&path, inputs)?;
+            found.push(path);
+        }
+    }
+    Ok(found)
+}
+
+/// Adds the config file `path`, if there is one, and what the strings in it name; other config files it includes too.
+fn add_config(path: &Path, inputs: &mut Inputs) -> Result<(), String> {
+    if !path.is_file() || inputs.contains_key(&format!("{FILE}{}", text(path)?)) {
+        return Ok(());
+    }
+    add_file(path, inputs)?;
+    let config = fs::read_to_string(path).map_err(|e| cannot(path, &e))?;
+    let folder = path.parent().unwrap_or(path);
+    // An included file is found from the config's folder, a program from the folder above that.
+    let bases = [folder, folder.parent().unwrap_or(folder)];
+    let mut included = Inputs::new();
+    for file in add_named(config.split(['"', '\'']), &bases, &mut included)? {
+        if file.extension().is_some_and(|e| e == "toml") {
+            add_config(&file, inputs)?;
+        }
+    }
+    inputs.append(&mut included);
+    Ok(())
+}
+
+/// Adds the files that cargo and rustup look for in the current folder and each one above it.
+fn add_settings(cargo_home: &Path, inputs: &mut Inputs) -> Result<(), String> {
+    let here = env::current_dir().map_err(|e| format!("cannot find the current folder: {e}"))?;
+    for dir in here.ancestors() {
+        for name in ["rust-toolchain", "rust-toolchain.toml"] {
+            let path = dir.join(name);
+            if path.is_file() {
+                add_file(&path, inputs)?;
+            }
+        }
+    }
+    for dir in here.ancestors().map(|dir| dir.join(".cargo")).chain([cargo_home.to_path_buf()]) {
+        for name in ["config", "config.toml"] {
+            add_config(&dir.join(name), inputs)?;
+        }
+    }
+    Ok(())
+}
+
+fn add_environment(inputs: &mut Inputs) -> Result<(), String> {
+    let here = env::current_dir().map_err(|e| format!("cannot find the current folder: {e}"))?;
+    let starts = |name: &str, with: &[&str]| with.iter().any(|w| name.starts_with(w));
+    for (name, value) in env::vars_os() {
+        let Some(name) = name.to_str() else { continue };
+        if starts(name, &READ) && !starts(name, &NOT_READ) {
+            add_variable(name, inputs);
+            let value = value.to_string_lossy();
+            add_named(value.split([' ', '\x1f', '=', ',']), &[&here], inputs)?;
+        }
+    }
+    Ok(())
+}
+
+/// The ids of the packages that `root` reaches, itself included, but for those only its tests need.
+fn reach<'a>(metadata: &'a Value, root: &'a str) -> BTreeSet<&'a str> {
+    let nodes: BTreeMap<&str, &Value> =
+        metadata["resolve"]["nodes"].as_array().into_iter().flatten().filter_map(|n| Some((n["id"].as_str()?, n))).collect();
+    let mut found = BTreeSet::new();
+    let mut next = vec![root];
+    while let Some(id) = next.pop() {
+        if found.insert(id) {
+            let deps = nodes.get(id).and_then(|n| n["deps"].as_array()).into_iter().flatten();
+            let built = deps.filter(|d| !d["dep_kinds"].as_array().is_some_and(|k| !k.is_empty() && k.iter().all(|k| k["kind"] == "dev")));
+            next.extend(built.filter_map(|d| d["pkg"].as_str()));
+        }
+    }
+    found
+}
+
+/// What cargo knows of the workspace: for the browser and for `host`, where build scripts and macros run.
+fn metadata(host: &str) -> Result<Value, String> {
+    let out = Command::new("cargo")
+        .args(["metadata", "--locked", "--format-version", "1", "--filter-platform", TARGET, "--filter-platform", host])
+        .stdin(Stdio::null())
+        .stderr(Stdio::inherit())
+        .output()
+        .map_err(|e| format!("cannot run cargo metadata: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("cargo metadata failed ({})", out.status));
+    }
+    serde_json::from_slice(&out.stdout).map_err(|e| format!("cargo metadata wrote no JSON: {e}"))
+}
+
+impl Key {
+    pub(crate) fn read(ask: &Ask) -> Result<Self, String> {
+        let mut inputs = Inputs::new();
+        for (flag, value) in &ask.flags {
+            inputs.insert(format!("flag {flag}"), sha256(value));
+        }
+        let me = env::current_exe().map_err(|e| format!("cannot find this program: {e}"))?;
+        inputs.insert("program rune-web-build".to_string(), sha256(fs::read(&me).map_err(|e| cannot(&me, &e))?));
+        for program in &ask.programs {
+            let path = on_path(program).ok_or_else(|| format!("{program} is not on PATH"))?;
+            // Both: the program on `PATH` can be a small one that picks the real one.
+            let says = Command::new(&path).arg("--version").stdin(Stdio::null()).output().map_err(|e| cannot(&path, &e))?;
+            let bytes = fs::read(&path).map_err(|e| cannot(&path, &e))?;
+            inputs.insert(format!("program {program}"), sha256([&says.stdout[..], &bytes].concat()));
+        }
+        let rustc = version(&env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))?;
+        let host = rustc.lines().find_map(|l| l.strip_prefix("host: ")).ok_or("rustc -vV names no host")?;
+        inputs.insert("program cargo".to_string(), sha256(version(OsStr::new("cargo"))?));
+        inputs.insert("program rustc".to_string(), sha256(&rustc));
+        let compiler = Command::new("cc").arg("--version").stdin(Stdio::null()).output().map_or_default(|o| o.stdout);
+        let release = fs::read("/etc/os-release").unwrap_or_default();
+        inputs.insert("system".to_string(), sha256([sha256(release), sha256(compiler)].concat()));
+
+        // It is in the module: a panic says the path of the crate's source.
+        let cargo_home = env::var_os("CARGO_HOME")
+            .map(PathBuf::from)
+            .or_else(|| Some(PathBuf::from(env::var_os("HOME")?).join(".cargo")))
+            .ok_or("neither CARGO_HOME nor HOME is set")?;
+        inputs.insert("folder of cargo".to_string(), sha256(cargo_home.as_os_str().as_encoded_bytes()));
+        add_settings(&cargo_home, &mut inputs)?;
+        add_environment(&mut inputs)?;
+
+        let metadata = metadata(host)?;
+        let folder = |key: &str| metadata[key].as_str().map(PathBuf::from).ok_or_else(|| format!("cargo metadata has no {key}"));
+        let workspace = folder("workspace_root")?;
+        let mut targets = vec![folder("target_directory")?];
+        targets.extend(folder("build_directory"));
+        // `OUT_DIR` is under it, and a package can put that into the module.
+        inputs.insert("folder of the build".to_string(), sha256(targets[0].as_os_str().as_encoded_bytes()));
+        add_file(&workspace.join("Cargo.lock"), &mut inputs)?;
+        add_file(&workspace.join("Cargo.toml"), &mut inputs)?;
+
+        let all: Vec<&Value> = metadata["packages"].as_array().into_iter().flatten().collect();
+        let asked: Vec<&str> = all.iter().filter_map(|p| p["id"].as_str()).filter(|id| is_package(id, ask.package)).collect();
+        let [root] = asked.as_slice() else {
+            return Err(format!("cargo metadata has {} packages that are {}", asked.len(), ask.package));
+        };
+        let reached = reach(&metadata, root);
+        let members: BTreeSet<&str> = metadata["workspace_members"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        let mut packages = BTreeMap::new();
+        for package in all {
+            let (Some(id), Some(manifest)) = (package["id"].as_str(), package["manifest_path"].as_str()) else {
+                return Err("cargo metadata has a package without an id or a manifest".to_string());
+            };
+            let manifest = Path::new(manifest);
+            let dir = manifest.parent().unwrap_or(manifest);
+            // Cargo reads the manifest of every member, whatever it builds.
+            if members.contains(id) {
+                add_file(manifest, &mut inputs)?;
+            }
+            if package["source"].is_null() && reached.contains(id) {
+                walk(dir, true, &targets, &mut inputs)?;
+            }
+            packages.insert(id.to_string(), dir.to_path_buf());
+        }
+        Ok(Self { inputs, workspace, cargo_home, packages, targets })
+    }
+
+    /// The hash now of `name`, an input that [`crate::track`] found. `None` when it is gone or can't be read.
+    pub(crate) fn again(&self, name: &str) -> Option<String> {
+        let mut inputs = Inputs::new();
+        if let Some(variable) = name.strip_prefix(VARIABLE) {
+            add_variable(variable, &mut inputs);
+        } else if let Some(file) = name.strip_prefix(FILE) {
+            add_file(Path::new(file), &mut inputs).ok()?;
+        } else {
+            let mut tree = Inputs::new();
+            walk(Path::new(name.strip_prefix(TREE)?), false, &self.targets, &mut tree).ok()?;
+            return Some(digest(&tree));
+        }
+        inputs.remove(name)
+    }
+}
+
+/// The real path of what is at `path`, without links. `None` when nothing is there.
+pub(crate) fn real(path: &Path) -> Result<Option<PathBuf>, String> {
+    match fs::canonicalize(path) {
+        Ok(path) => Ok(Some(path)),
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(None),
+        Err(e) => Err(cannot(path, &e)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use serde_json::json;
+
+    use super::{Inputs, digest, reach};
+
+    /// A small generator of numbers that look random and are the same in every run (xorshift).
+    struct Numbers(u64);
+
+    impl Numbers {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            usize::try_from(self.0 % n as u64).expect("small")
+        }
+
+        /// Few letters and short, so that two lists are often the same letters cut in other places.
+        fn word(&mut self) -> String {
+            (0..self.below(4)).map(|_| ['a', 'b', ' '][self.below(3)]).collect()
+        }
+    }
+
+    #[test]
+    fn two_lists_of_inputs_have_one_digest_only_if_they_are_the_same() {
+        let mut numbers = Numbers(0x9e37_79b9_7f4a_7c15);
+        let (mut lists, mut digests) = (BTreeSet::new(), BTreeSet::new());
+        for _ in 0..20_000 {
+            let list: Inputs = (0..numbers.below(4)).map(|_| (numbers.word(), numbers.word())).collect();
+            digests.insert(digest(&list));
+            lists.insert(list);
+        }
+        assert!(lists.len() > 5_000, "{} lists are too few to tell", lists.len());
+        assert_eq!(digests.len(), lists.len());
+    }
+
+    #[test]
+    fn a_package_reaches_what_it_is_built_from_and_not_what_only_tests_need() {
+        let dep = |id: &str, kinds: &[Option<&str>]| json!({ "pkg": id, "dep_kinds": kinds.iter().map(|k| json!({ "kind": k })).collect::<Vec<_>>() });
+        let metadata = json!({ "resolve": { "nodes": [
+            { "id": "app", "deps": [dep("lib", &[None]), dep("script", &[Some("build")]), dep("test", &[Some("dev")]), dep("both", &[Some("dev"), None])] },
+            { "id": "lib", "deps": [dep("deep", &[None]), dep("app", &[None])] },
+            { "id": "other", "deps": [dep("lib", &[None])] },
+        ] } });
+        assert_eq!(reach(&metadata, "app"), BTreeSet::from(["app", "both", "deep", "lib", "script"]));
+    }
+}

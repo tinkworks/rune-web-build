@@ -3,8 +3,8 @@
 Builds a Rune app for the browser, checks its size against a budget, and checks that it starts.
 
 **Status:** `build` works: it compiles a package for the browser, runs `wasm-bindgen`, optionally `wasm-opt` and Rune's
-`rune split`, writes gzip and Brotli copies, and checks a size budget. The boot check and the reuse key are not built yet; the plan is in
-[AGENTS.md](AGENTS.md).
+`rune split`, writes gzip and Brotli copies, and checks a size budget. If nothing it reads has changed, the earlier bundle is the
+answer. The boot check is not built yet; the plan is in [AGENTS.md](AGENTS.md).
 
 ## What it will answer
 
@@ -55,9 +55,10 @@ rune-web-build build -p mek-app --out target/web --json
   `--bin`. A wasm file built for a dependency, or for another target of the package, is never taken for it. `--name`
   must be one file name (no `/` or `\`, not starting with `.` or `-`); the module has to be among the compressed files.
 - `-p` takes what cargo's `-p` takes (`app`, `app@0.1.0`, a package URL) except a pattern, which can be several packages.
-- The bundle is written to `<out>.partial` and renamed to `<out>` when everything is done. Once the build has that folder,
-  the earlier bundle is removed before anything else is checked, so a build that fails after that leaves no folder and no
-  old bundle that looks new. A usage error (exit 2) happens before anything is touched.
+- If nothing the build reads has changed since the bundle in `<out>` was built, that bundle is the answer: see [Reuse](#reuse).
+- The bundle is written to `<out>.partial` and renamed to `<out>` when everything is done. Once the build has that folder and
+  the earlier bundle is not the answer, that bundle is removed before anything else is checked, so a build that fails after
+  that leaves no folder and no old bundle that looks new. A usage error (exit 2) happens before anything is touched.
 
 ### Split builds
 
@@ -108,6 +109,39 @@ rune-web-build build -p mek-app --out target/web --json |
   a file twice or names none is exit 17. So is one that names a file the bundle doesn't have (only the `.wasm`, `.js`, `.json` and `.ttf`
   files have sizes in the report), unless another file is over its limit: then it is exit 16 and the message has both.
 
+### Reuse
+
+A build leaves a record in its bundle, `.rune-web-build.key`: the SHA-256 of each thing it read. The next build to the same
+`--out` compares. If all of it is the same, and each file of the bundle is as it was written, cargo and the other steps don't run, the
+exit code is 0, and the report says `reused the earlier bundle` (`"reused": true` with `--json`; there are no steps then, and no
+times per file). Otherwise it builds, and the report names what changed. To build anyway, delete the bundle.
+
+What is in the key:
+
+- Every file in the folder of the package and of each package at a path that it is built from; the manifests of the workspace;
+  `Cargo.lock`, which pins the rest. Not in it are `.git`, cargo's target folders, bundles of this tool, and other packages inside a
+  package's folder. A package of the workspace that yours doesn't use can change without a new build.
+- Files outside of these folders that the package includes, and the files, folders and variables that build scripts ask cargo to watch,
+  also those of `env!` and `option_env!`. They are read from the notes rustc and cargo leave for each crate.
+- Cargo's config files, the toolchain files, and the files and programs these name, such as a wrapper or a linker.
+- The versions of cargo and rustc, and the bytes and version of `wasm-bindgen`, `wasm-opt`, `rune` and this tool.
+- The flags, but for `--out`, `--budget` and `--json`. The budget of this run is checked against the bundle, reused or not.
+- Variables that start with `CARGO`, `__CARGO`, `RUSTC`, `RUSTFLAGS`, `RUSTUP_TOOLCHAIN`, `WASM_BINDGEN_`, `BINARYEN_`, `RUNE_` or
+  `SOURCE_DATE_EPOCH`, but for cargo's on output, downloads, registries (their tokens) and the number of jobs.
+- `/etc/os-release` and the version of `cc`, for the system that links build scripts and macros.
+
+Good to know:
+
+- The key has the paths of the workspace, cargo's home and the target folder, since they can end up in the module. A bundle copied to
+  another path is built again.
+- It sees what cargo sees. A build script or macro that reads something outside its package and doesn't tell cargo (the time, the network,
+  the output of `git`) is not seen, as it isn't by `cargo build`.
+- A build is never reused, and the report says why, if something in the key changed while it ran, if a build script watches a file that
+  isn't there (cargo runs it every time), if cargo left no notes, or if the toolchain was built from source.
+- The record has paths and names of variables, and hashes, never values. Keep files that start with a dot off a public web server.
+- `tests/reuse.rs` changes each input of a recorded key and expects a new one, and holds the key against every file a real
+  build opens, listed by `strace`. That build has no `--split`, so what the real `rune` opens has not been listed.
+
 ### What it touches beside `--out`
 
 | Path | What the tool does with it | Its own if |
@@ -148,7 +182,7 @@ rune-web-build build -p mek-app --out target/web --json |
 
 | Code | Means |
 | --- | --- |
-| 0 | Built; the report is on stdout |
+| 0 | Built, or the earlier bundle is still the answer; the report on stdout says which |
 | 2 | No command given (nothing was done), or a usage error (a bad `--name`, `--out` or `-p` included) |
 | 3 | No `Cargo.toml` here or above, or `Cargo.lock` can't be read |
 | 4 | `Cargo.lock` has no `wasm-bindgen`, or more than one version of it |

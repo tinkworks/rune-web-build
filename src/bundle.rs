@@ -1,6 +1,7 @@
 //! The output folder, written whole or not at all. A build works in `<out>.partial` and renames it to `<out>`
-//! only when every step is done. Once it has that folder, the earlier bundle is removed, so a build that fails
-//! leaves no folder, never an old bundle that looks like this build's.
+//! only when every step is done. Once it has that folder, and the earlier bundle is not the answer
+//! ([`crate::reuse`]), that bundle is removed, so a build that fails leaves no folder, never an old bundle that
+//! looks like this build's.
 //!
 //! What it may touch, and how it knows that a thing is its own:
 //!
@@ -40,14 +41,16 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{self, Path, PathBuf};
 use std::process::Stdio;
+use std::time::SystemTime;
 
 use crate::failure::{Code, Failure};
 
 /// In every folder this tool makes. An `<out>` without it is never removed or replaced.
-const MARKER: &str = ".rune-web-build";
+pub(crate) const MARKER: &str = ".rune-web-build";
 /// In a folder a build works in, until it is the bundle. It holds the lock; it is made first and removed last.
-const SIGN: &str = ".rune-web-build.building";
-/// Made and removed at once in each folder of the earlier bundle, to find out whether that is allowed.
+pub(crate) const SIGN: &str = ".rune-web-build.building";
+/// Made and removed at once: in each folder of the earlier bundle, to find out whether that is allowed, and in the
+/// folder a build works in, for the time.
 const PROBE: &str = ".rune-web-build.probe";
 /// How both files start, whichever version wrote them.
 const OURS: &str = "rune-web-build ";
@@ -293,8 +296,8 @@ fn claim(partial: &Path) -> Result<File, Failure> {
 }
 
 impl Staging {
-    /// Takes the folder `<out>.partial`, then removes the earlier bundle. If either is somebody else's, or another
-    /// build has the folder, it is an error and both are as they were.
+    /// Takes the folder `<out>.partial`. If it or `<out>` is somebody else's, or another build has the folder, it is
+    /// an error and both are as they were. The earlier bundle stays until [`Self::replace`].
     pub(crate) fn begin(out: &Path) -> Result<Self, Failure> {
         let name = out.file_name().ok_or_else(|| Failure::new(Code::NotOurs, format!("--out {} names no folder", out.display())))?;
         // Without what can follow the name: `web/` and `web/.` would lead through a link at `web`.
@@ -312,11 +315,25 @@ impl Staging {
             }
             failure
         })?;
-        let staging = Self { sign: Some(sign), partial, out };
-        match staging.prepare() {
-            Ok(()) => Ok(staging),
-            Err(failure) => Err(staging.abandon(failure)),
+        Ok(Self { sign: Some(sign), partial, out })
+    }
+
+    /// Removes the earlier bundle and makes the folder ready to build in.
+    pub(crate) fn replace(self) -> Result<Self, Failure> {
+        match self.prepare() {
+            Ok(()) => Ok(self),
+            Err(failure) => Err(self.abandon(failure)),
         }
+    }
+
+    /// Gives the folder back when the earlier bundle, which stays, is the answer.
+    pub(crate) fn keep_earlier(mut self) -> Result<(), Failure> {
+        self.remove()
+    }
+
+    /// Where the bundle is, or will be. Absolute.
+    pub(crate) fn out(&self) -> &Path {
+        &self.out
     }
 
     fn prepare(&self) -> Result<(), Failure> {
@@ -361,6 +378,17 @@ impl Staging {
                 failure.message.push_str(&format!(" (in {})", self.partial.display()));
             }
             failure
+        })
+    }
+
+    /// The time now by the clock that stamps files, which can be some milliseconds behind the system's.
+    pub(crate) fn time_of_files(&self) -> Result<SystemTime, Failure> {
+        self.inside(|| {
+            let probe = Path::new(PROBE);
+            let file = File::create(probe).map_err(|e| io("cannot create", probe, &e))?;
+            let time = file.metadata().and_then(|m| m.modified()).map_err(|e| io("cannot read", probe, &e))?;
+            fs::remove_file(probe).map_err(|e| io("cannot remove", probe, &e))?;
+            Ok(time)
         })
     }
 
@@ -423,6 +451,13 @@ impl Drop for Staging {
     fn drop(&mut self) {
         let _ = self.remove();
     }
+}
+
+/// Whether `dir` is a bundle of this tool, or a folder a build works in.
+pub(crate) fn is_ours(dir: &Path) -> bool {
+    let starts =
+        |file| matches!(start_of(&dir.join(file), OpenOptions::new().read(true)), Ok(Some((_, start))) if start == OURS.as_bytes());
+    starts(MARKER) || starts(SIGN)
 }
 
 /// Whether the name of `out` is one a build works in.
