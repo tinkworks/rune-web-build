@@ -1,5 +1,7 @@
 //! Builds a Rune app for the browser, checks its size against a budget, and checks that it starts.
 
+mod boot;
+mod browser;
 mod budget;
 mod build;
 mod bundle;
@@ -9,6 +11,7 @@ mod key;
 mod lockfile;
 mod report;
 mod reuse;
+mod serve;
 mod snippets;
 mod split;
 mod tools;
@@ -17,7 +20,7 @@ mod track;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use clap::builder::{PathBufValueParser, TypedValueParser};
 use clap::{Args, Parser, Subcommand};
@@ -52,6 +55,27 @@ enum Command {
     /// the second case an earlier bundle is still there. If the folder is moved, removed or replaced during the
     /// build, the build stops and leaves what is there now. No other path beside `<out>` is used.
     Build(BuildArgs),
+    /// Load a bundle in a headless browser and wait for its first frame.
+    ///
+    /// Serves the folder on this machine only and loads its index.html, or, without one, a page that starts its one
+    /// module. It fails if the app panics, throws an error nothing catches, or draws nothing to a canvas within the time
+    /// limit. The browser is a pinned release that has to be on PATH; the tool never downloads it. It changes nothing in the folder.
+    Boot(BootArgs),
+}
+
+#[derive(Args)]
+struct BootArgs {
+    /// The bundle: the folder `build` wrote with --out
+    out: PathBuf,
+    /// The way to draw that is tried. The app sees a browser with WebGPU only on the webgpu path
+    #[arg(long, value_enum, default_value = "auto")]
+    gpu: boot::Gpu,
+    /// The most seconds from loading the page to its first frame, for each path
+    #[arg(long, value_name = "SECONDS", default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..=3600))]
+    timeout: u64,
+    /// Print the report as JSON
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Args)]
@@ -352,19 +376,30 @@ fn size(path: &std::path::Path) -> Result<u64, Failure> {
     fs::metadata(path).map(|m| m.len()).map_err(|e| Failure::new(Code::Io, format!("cannot read {}: {e}", path.display())))
 }
 
+/// The report of a command that did what it says.
+fn run(command: &Command) -> Result<String, Failure> {
+    let (json, text) = match command {
+        Command::Build(args) => {
+            let report = build(args)?;
+            (args.json.then(|| report.json()), report.text())
+        }
+        Command::Boot(args) => {
+            let booted = boot::boot(&args.out, args.gpu, Duration::from_secs(args.timeout))?;
+            (args.json.then(|| booted.json()), booted.text())
+        }
+    };
+    Ok(json.map_or(text, |json| format!("{json:#}\n")))
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let Some(Command::Build(args)) = cli.command else {
-        eprintln!("rune-web-build: no command was given, so nothing was done (try `build --help`)");
+    let Some(command) = cli.command else {
+        eprintln!("rune-web-build: no command was given, so nothing was done (try `--help`)");
         return ExitCode::from(Code::NoAnswer as u8);
     };
-    match build(&args) {
+    match run(&command) {
         Ok(report) => {
-            if args.json {
-                println!("{}", serde_json::to_string_pretty(&report.json()).unwrap_or_default());
-            } else {
-                print!("{}", report.text());
-            }
+            print!("{report}");
             ExitCode::SUCCESS
         }
         Err(failure) => {

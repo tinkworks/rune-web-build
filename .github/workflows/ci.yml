@@ -104,6 +104,19 @@ jobs:
         run: |
           command -v strace || { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends strace; }
           strace --version | head -n 1
+      # The release and SHA-256 src/tools.rs accepts (repo-rules compares them), for the boot check's tests.
+      - name: Install the headless browser
+        env:
+          BROWSER_VERSION: 159.0.8154.112
+          BROWSER_SHA256: 698e182d4e1144476a76e1453057a7cd8b4a5532270ff8813942df620b02a802
+        run: |
+          archive="$RUNNER_TEMP/browser.zip"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$archive" \
+            "https://storage.googleapis.com/chrome-for-testing-public/$BROWSER_VERSION/linux64/chrome-headless-shell-linux64.zip"
+          echo "$BROWSER_SHA256  $archive" | sha256sum --check --quiet
+          unzip -q "$archive" -d "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/chrome-headless-shell-linux64" >>"$GITHUB_PATH"
+          "$RUNNER_TEMP/chrome-headless-shell-linux64/chrome-headless-shell" --version
       - if: ${{ !inputs.test }}
         run: cargo fmt --check
       - if: ${{ !inputs.test }}

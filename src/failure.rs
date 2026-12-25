@@ -44,6 +44,20 @@ pub(crate) enum Code {
     RuneVersion = 19,
     /// `rune split` failed, or wrote something that can't be used.
     SplitFailed = 20,
+    /// The browser of the boot check is not on `PATH`.
+    BrowserMissing = 21,
+    /// The browser on `PATH` is not the pinned version.
+    BrowserVersion = 22,
+    /// The browser could not be started, ended early or did not answer.
+    BrowserFailed = 23,
+    /// What `boot` was given is no bundle with one app to start.
+    NoBundle = 24,
+    /// The app panicked, threw an error nothing caught, or crashed before its first frame.
+    Panicked = 25,
+    /// The app drew no first frame within the time limit, or not with what was asked for.
+    NoFrame = 26,
+    /// WebGPU was asked for and the machine doesn't have it.
+    NoWebgpu = 27,
 }
 
 #[derive(Debug)]
