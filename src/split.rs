@@ -115,6 +115,18 @@ fn read_manifest() -> Result<Value, Failure> {
     serde_json::from_str(&text).map_err(|e| failed(format!("rune split's {} is not JSON: {e}", path.display())))
 }
 
+/// The manifest in [`DIR`] and the files it names, each of which has to be there.
+fn read_files() -> Result<(Value, String, Vec<String>), Failure> {
+    let mut manifest = read_manifest()?;
+    let (main, chunks) = files_of(&mut manifest)?;
+    for file in std::iter::once(&main).chain(&chunks) {
+        if !fs::symlink_metadata(Path::new(DIR).join(file)).is_ok_and(|m| m.is_file()) {
+            return Err(failed(format!("rune split's {MANIFEST} names {file}, which it didn't write as a file")));
+        }
+    }
+    Ok((manifest, main, chunks))
+}
+
 impl<'a> Split<'a> {
     /// Cuts `wasm`, the module cargo built.
     pub(crate) fn cut(rune: &'a Path, staging: &'a Staging, wasm: &Path, tag: Option<&'a str>) -> Result<Self, Failure> {
@@ -122,7 +134,7 @@ impl<'a> Split<'a> {
         // `--pre-opt`: the files are not final yet, so Rune leaves their sizes for later.
         let dir = split.dir();
         split.run(|cmd| cmd.arg(wasm).arg("--out-dir").arg(dir).arg("--pre-opt"))?;
-        (split.main, split.chunks) = staging.inside(|| files_of(&mut read_manifest()?))?;
+        (_, split.main, split.chunks) = staging.inside(read_files)?;
         Ok(split)
     }
 
@@ -192,8 +204,7 @@ impl<'a> Split<'a> {
         let folder = self.dir();
         self.run(|cmd| cmd.arg("--finalize-manifest").arg(folder))?;
         self.staging.inside(|| {
-            let mut manifest = read_manifest()?;
-            let (main, chunks) = files_of(&mut manifest)?;
+            let (mut manifest, main, chunks) = read_files()?;
             rename(&dir.join(main), Path::new(module))?;
             for chunk in &chunks {
                 if fs::symlink_metadata(chunk).is_ok() {

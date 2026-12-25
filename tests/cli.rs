@@ -1301,18 +1301,42 @@ fn a_rune_split_that_fails_or_names_a_bad_file_is_exit_20() {
     sb.good_cargo().good_bindgen();
     let writes = |file: &str| {
         format!(
-            "/bin/mkdir \"$4\"; echo '{{\"main\":{{\"file\":\"main.wasm\"}},\"chunks\":[{{\"file\":\"{file}\"}}]}}' > \"$4/split-manifest.json\""
+            "/bin/mkdir \"$4\"; /bin/cp \"$2\" \"$4/main.wasm\"; echo '{{\"main\":{{\"file\":\"main.wasm\"}},\"chunks\":[{{\"file\":\"{file}\"}}]}}' > \"$4/split-manifest.json\""
         )
     };
     for split in ["echo 'no split points' >&2; exit 1", "exit 0", &writes("../../app.wasm"), &writes("app.js")] {
         sb.rune("rune 0.0.1 (85ff08c8e227)", split);
         let out = sb.run(&["build", "-p", "app", "--out", "web", "--split"], true);
-        assert_ne!(out.status.code(), Some(0), "{split}");
-        if !split.contains("app.js") {
-            assert_eq!(out.status.code(), Some(20), "{split}: {}", stderr(&out));
-        }
+        assert_eq!(out.status.code(), Some(20), "{split}: {}", stderr(&out));
+        assert!(!split.contains("app.js") || stderr(&out).contains("names app.js, which it didn't write"), "{}", stderr(&out));
         assert!(sb.proj().join("app.wasm").is_file(), "{split}: cargo's file is still there");
         sb.nothing_left_behind();
+    }
+}
+
+#[test]
+fn a_final_manifest_that_names_a_file_rune_did_not_write_is_exit_20() {
+    let sb = Sandbox::new("rune-final-missing");
+    sb.good_cargo().good_bindgen().rune(
+        "rune 0.0.1 (85ff08c8e227)",
+        r#"manifest() { echo "{\"main\":{\"file\":\"main.wasm\"},\"chunks\":[$1]}" > split-manifest.json; }
+if [ "$2" = --finalize-manifest ]; then cd "$3" && manifest '{"file":"gone.wasm"}'
+else /bin/mkdir "$4" && /bin/cp "$2" "$4/main.wasm" && cd "$4" && manifest ''; fi"#,
+    );
+    let out = sb.run(&["build", "-p", "app", "--out", "web", "--split"], true);
+    assert_eq!(out.status.code(), Some(20), "{}", stderr(&out));
+    assert!(stderr(&out).contains("names gone.wasm, which it didn't write"), "{}", stderr(&out));
+    sb.nothing_left_behind();
+}
+
+#[test]
+fn a_budget_can_limit_the_split_manifest() {
+    let sb = Sandbox::new("split-budget");
+    sb.good_cargo().good_bindgen().good_rune();
+    for (raw, code) in [(300_000, 0), (1, 16)] {
+        budget(&sb, "split-manifest.json", raw);
+        let out = sb.run(&["build", "-p", "app", "--out", "web", "--split", "--budget", "budget.json"], true);
+        assert_eq!(out.status.code(), Some(code), "{raw}: {}", stderr(&out));
     }
 }
 
