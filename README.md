@@ -118,11 +118,13 @@ times per file). Otherwise it builds, and the report names what changed. To buil
 
 What is in the key:
 
-- Every file in the folder of the package and of each package at a path that it is built from; the manifests of the workspace;
-  `Cargo.lock`, which pins the rest. Not in it are `.git`, cargo's target folders, bundles of this tool, and other packages inside a
-  package's folder. A package of the workspace that yours doesn't use can change without a new build.
+- Every file in the folder of the package and of each package at a path that it is built from with these `--features`, also behind a
+  link to a folder; the manifests of the workspace, and of another one that such a package belongs to; `Cargo.lock`, which pins the
+  rest. Not in it are `.git`, cargo's target folders, bundles of this tool, and other packages inside a package's folder. A package of
+  the workspace that yours doesn't use can change without a new build.
 - Files outside of these folders that the package includes, and the files, folders and variables that build scripts ask cargo to watch,
-  also those of `env!` and `option_env!`. They are read from the notes rustc and cargo leave for each crate.
+  also those of `env!` and `option_env!`. They are read from the notes rustc and cargo leave for each crate. If the path goes through a
+  link, where it leads is in the key too.
 - Cargo's config files, the toolchain files, and the files and programs these name, such as a wrapper or a linker.
 - The versions of cargo and rustc, and the bytes and version of `wasm-bindgen`, `wasm-opt`, `rune` and this tool.
 - The flags, but for `--out`, `--budget` and `--json`. The budget of this run is checked against the bundle, reused or not.

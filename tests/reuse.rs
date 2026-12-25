@@ -242,6 +242,16 @@ fn change(fake: &mut Fake, name: &str) -> Box<dyn FnOnce(&mut Fake)> {
             write(&new, "");
             Box::new(move |_| fs::remove_file(new).expect("undo"))
         }
+        ("place", path) => {
+            // What was there moves, and a link to it takes its place: the same bytes from elsewhere.
+            let (path, moved) = (PathBuf::from(path), PathBuf::from(format!("{path}.moved")));
+            fs::rename(&path, &moved).expect("move");
+            symlink(&moved, &path).expect("link");
+            Box::new(move |_| {
+                fs::remove_file(&path).expect("remove link");
+                fs::rename(&moved, &path).expect("undo");
+            })
+        }
         ("variable", variable) => {
             let variable = variable.to_string();
             let was = fake.variables.insert(variable.clone(), "changed".to_string());
@@ -333,7 +343,7 @@ fn whichever_input_changes_the_key_is_new_and_undone_it_is_the_old_one() {
     let mut seen = BTreeSet::from([first.clone()]);
     // This repository's own, which cargo reads too: the scratch folder is under it. They are not the test's to change.
     let repository = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let not_ours = [".cargo/config.toml", "rust-toolchain.toml"].map(|f| format!("file {}", repository.join(f).display()));
+    let not_ours = [".cargo/config.toml", "rust-toolchain.toml", "Cargo.toml"].map(|f| format!("file {}", repository.join(f).display()));
     for name in names.iter().filter(|name| !not_ours.contains(name)) {
         let undo = change(&mut fake, name);
         assert!(seen.insert(fake.builds_anew(name)), "{name} was changed and the key is an old one");
@@ -359,6 +369,75 @@ fn a_file_that_comes_goes_or_moves_gives_a_new_key() {
     assert!(seen.insert(fake.builds_anew("a removed file")));
     fake.variables.insert("CARGO_PROFILE_RELEASE_LTO".to_string(), "fat".to_string());
     assert!(seen.insert(fake.builds_anew("a new variable")));
+}
+
+/// Points the link `path` at `to`.
+fn relink(path: &Path, to: &str) {
+    let _ = fs::remove_file(path);
+    symlink(to, path).expect("link");
+}
+
+#[test]
+fn what_is_behind_a_link_to_a_folder_is_in_the_key() {
+    let fake = Fake::new("linked-folder");
+    let w = fake.at("w");
+    write(&w.join("proto/deep/a.txt"), "1");
+    write(&w.join("other-proto/deep/a.txt"), "1");
+    relink(&w.join("app/proto"), "../chain");
+    relink(&w.join("app/proto-again"), "../proto");
+    relink(&w.join("chain"), "proto");
+    // Round in circles, and to cargo's output, which each build changes.
+    relink(&w.join("proto/deep/up"), "..");
+    relink(&w.join("app/src/self"), ".");
+    relink(&w.join("app/made"), "../target/wasm32-unknown-unknown/release");
+    write(&fake.at("says/build"), "echo x >> \"$ROOT/w/target/wasm32-unknown-unknown/release/log\"");
+    fake.builds_anew("the first build");
+    fake.reuses("nothing changed");
+    append(&w.join("proto/deep/a.txt"), "2");
+    fake.builds_anew("a file behind a link");
+    fake.reuses("a file behind a link");
+    relink(&w.join("chain"), "other-proto");
+    fake.builds_anew("the second link of a chain");
+    append(&w.join("other-proto/deep/a.txt"), "2");
+    fake.builds_anew("a file behind the new end");
+    fake.reuses("a file behind the new end");
+}
+
+#[test]
+fn a_link_outside_the_packages_that_leads_elsewhere_gives_a_new_key() {
+    let fake = Fake::new("moved-link");
+    let release = fake.at("w/target/wasm32-unknown-unknown/release");
+    let shared = fake.at("w/shared");
+    for version in ["v1", "v2"] {
+        write(&shared.join(version).join("text.txt"), version);
+        write(&shared.join(format!("{version}.txt")), version);
+    }
+    relink(&shared.join("cur.txt"), "v1.txt");
+    relink(&shared.join("now"), "v1");
+    let note = format!("{}: app/src/lib.rs app/src/../../shared/cur.txt\n", release.join("app.wasm").display());
+    write(&release.join("app.d"), &note);
+    write(&release.join("build/dep/1/run/stdout"), "cargo::rerun-if-changed=../shared/now\n");
+    fake.builds_anew("the first build");
+    fake.reuses("nothing changed");
+    for link in ["cur.txt", "now"] {
+        relink(&shared.join(link), if link == "now" { "v2" } else { "v2.txt" });
+        fake.builds_anew(link);
+        fake.reuses(link);
+    }
+}
+
+#[test]
+fn a_manifest_that_a_package_inherits_from_is_in_the_key() {
+    let fake = Fake::new("inherits");
+    write(&fake.at("w/apart/Cargo.toml"), "[workspace]\n");
+    write(&fake.at("w/dep/Cargo.toml"), "[package]\nworkspace = \"../apart\"\nedition.workspace = true\n");
+    fake.builds_anew("the first build");
+    fake.reuses("nothing changed");
+    append(&fake.at("w/apart/Cargo.toml"), "package.edition = \"2024\"\n");
+    fake.builds_anew("the workspace that a package names");
+    write(&fake.at("Cargo.toml"), "[workspace]\n");
+    fake.builds_anew("a workspace above");
+    fake.reuses("a workspace above");
 }
 
 #[test]
@@ -573,6 +652,8 @@ fn every_file_a_real_build_opens_is_in_the_key() {
     let root = scratch("audit");
     let w = root.join("w");
     copy(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/reach"), &w);
+    // What `libgpu`'s build script reads through a link to a folder.
+    symlink("../../shared/linked", w.join("outside/libgpu/linked")).expect("link");
     let made = ["target", "bundle", "tmp"].map(|d| root.join(d));
     fs::create_dir(&made[2]).expect("make tmp");
     let fetched = Command::new("cargo").args(["fetch", "--locked"]).current_dir(&w).output().expect("run cargo fetch");
@@ -585,7 +666,7 @@ fn every_file_a_real_build_opens_is_in_the_key() {
                 .arg(&trace)
                 .arg(BIN);
         }
-        cmd.args(["build", "-p", "app", "--opt", "z", "--json", "--out"])
+        cmd.args(["build", "-p", "app", "--features", "gpu", "--opt", "z", "--json", "--out"])
             .arg(&made[1])
             .current_dir(&w)
             .env("CARGO_TARGET_DIR", &made[0])
@@ -613,6 +694,10 @@ fn every_file_a_real_build_opens_is_in_the_key() {
         "dep/build.rs",
         "shared/included.txt",
         "shared/listed.txt",
+        "shared/linked/deep.txt",
+        "outside/Cargo.toml",
+        "outside/libgpu/Cargo.toml",
+        "outside/libgpu/data.txt",
     ] {
         let file = w.join(file);
         let mut without = names.clone();

@@ -192,6 +192,7 @@ fn ask(args: &BuildArgs) -> Ask<'_> {
     }
     Ask {
         package,
+        features: features.as_deref(),
         flags: vec![
             ("--package", package.clone()),
             ("--bin", optional(bin)),

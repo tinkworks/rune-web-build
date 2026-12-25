@@ -2,4 +2,5 @@
 # What `app` is built from comes from each kind of place a package can read.
 [workspace]
 members = ["app", "dep", "other"]
+exclude = ["outside"]
 resolver = "3"

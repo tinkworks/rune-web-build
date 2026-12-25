@@ -4,7 +4,8 @@
 //! It is read before cargo starts and holds:
 //!
 //! - every file in the folder of each path package that the package reaches ([`walk`] says which folders inside are
-//!   left out), the manifests of the workspace, and `Cargo.lock`, which pins every other package by checksum or commit;
+//!   left out), the manifests of the workspace and of others such a package belongs to, and `Cargo.lock`, which pins
+//!   every other package by checksum or commit;
 //! - cargo's config files, the toolchain file, and each file that one of them or a variable names;
 //! - what `cargo -vV` and `rustc -vV` say, and for `wasm-bindgen`, `wasm-opt`, `rune` and this tool the program's bytes;
 //! - the flags of this tool that change the bundle, and the variables that cargo, rustc and these programs read;
@@ -38,6 +39,7 @@ pub(crate) type Inputs = BTreeMap<String, String>;
 pub(crate) const FILE: &str = "file ";
 pub(crate) const TREE: &str = "tree ";
 pub(crate) const VARIABLE: &str = "variable ";
+pub(crate) const PLACE: &str = "place ";
 const LINK: &str = "link ";
 
 /// Variables with these at the start can change what cargo and the other programs write.
@@ -58,6 +60,7 @@ const NOT_READ: [&str; 8] = [
 /// What the key is asked for.
 pub(crate) struct Ask<'a> {
     pub(crate) package: &'a str,
+    pub(crate) features: Option<&'a str>,
     /// Each flag of the build and its value.
     pub(crate) flags: Vec<(&'static str, String)>,
     /// The programs the build runs after cargo.
@@ -115,25 +118,69 @@ pub(crate) fn add_variable(name: &str, inputs: &mut Inputs) {
 /// Adds every file under `dir`. Left out are folders that hold what a build writes (cargo's, and bundles of this
 /// tool), `.git`, and with `one_package` other packages inside this one, as cargo does; those the build reaches are
 /// added on their own. If a build does read a file in one of these, [`crate::track`] finds it.
+///
+/// Cargo follows links to folders, and so does this. What is behind one is named by its real path, so that it doesn't
+/// matter which of several links is met first.
 pub(crate) fn walk(dir: &Path, one_package: bool, targets: &[PathBuf], inputs: &mut Inputs) -> Result<(), String> {
+    walk_new(dir, one_package, targets, &mut BTreeSet::new(), inputs)
+}
+
+/// [`walk`], where `linked` are the folders that a link already led to: links can go round in a circle.
+fn walk_new(dir: &Path, one_package: bool, targets: &[PathBuf], linked: &mut BTreeSet<PathBuf>, inputs: &mut Inputs) -> Result<(), String> {
+    let is_left_out = |path: &Path| {
+        let written = targets.iter().any(|t| t == path) || path.join("CACHEDIR.TAG").exists() || bundle::is_ours(path);
+        let other = one_package && path.join("Cargo.toml").exists();
+        written || other || path.file_name().is_some_and(|name| name == ".git")
+    };
+    // A link can lead right into the middle of cargo's output.
+    let is_output = |path: &Path| targets.iter().any(|t| path.starts_with(t) && !dir.starts_with(t));
     for entry in fs::read_dir(dir).map_err(|e| cannot(dir, &e))? {
         let entry = entry.map_err(|e| cannot(dir, &e))?;
         let path = entry.path();
         let kind = entry.file_type().map_err(|e| cannot(&path, &e))?;
         if kind.is_symlink() {
             let target = fs::read_link(&path).map_err(|e| cannot(&path, &e))?;
-            inputs.insert(format!("{LINK}{}", text(&path)?), sha256(target.as_os_str().as_encoded_bytes()));
+            // The next link of a chain can lead elsewhere while this one stays: where it ends counts too.
+            let end = real(&path)?;
+            let ends = [Some(&target), end.as_ref()].map(|p| p.map_or_else(String::new, |p| sha256(p.as_os_str().as_encoded_bytes())));
+            inputs.insert(format!("{LINK}{}", text(&path)?), sha256(ends.concat()));
             if path.is_file() {
                 add_file(&path, inputs)?;
+            } else if let Some(end) = end.filter(|end| end.is_dir() && !is_left_out(&path) && !is_left_out(end) && !is_output(end))
+                && linked.insert(end.clone())
+            {
+                walk_new(&end, one_package, targets, linked, inputs)?;
             }
         } else if kind.is_file() {
             add_file(&path, inputs)?;
-        } else if kind.is_dir() {
-            let written = targets.contains(&path) || path.join("CACHEDIR.TAG").exists() || bundle::is_ours(&path);
-            let other = one_package && path.join("Cargo.toml").exists();
-            if !written && !other && entry.file_name() != ".git" {
-                walk(&path, one_package, targets, inputs)?;
-            }
+        } else if kind.is_dir() && !is_left_out(&path) {
+            walk_new(&path, one_package, targets, linked, inputs)?;
+        }
+    }
+    Ok(())
+}
+
+/// Adds the path that `path` leads to, for one written with links or `..`: it can lead elsewhere while the file it led
+/// to stays as it is.
+pub(crate) fn add_place(path: &Path, inputs: &mut Inputs) -> Result<(), String> {
+    let end = real(path)?.ok_or_else(|| format!("{} is not there", path.display()))?;
+    if end != path {
+        inputs.insert(format!("{PLACE}{}", text(path)?), sha256(end.as_os_str().as_encoded_bytes()));
+    }
+    Ok(())
+}
+
+/// Adds the manifests that the package with `manifest` can inherit from (`edition.workspace = true`). Its workspace is
+/// that of a folder above it, or the one it names (`workspace = "../root"`): each string in the manifest that names a
+/// folder with a manifest is taken for that.
+fn add_workspace(manifest: &Path, inputs: &mut Inputs) -> Result<(), String> {
+    let dir = manifest.parent().unwrap_or(manifest);
+    let says = fs::read_to_string(manifest).map_err(|e| cannot(manifest, &e))?;
+    let named = says.split(['"', '\'']).filter(|word| !word.contains('\n')).map(|word| dir.join(word));
+    for folder in dir.ancestors().map(Path::to_path_buf).chain(named) {
+        let above = folder.join("Cargo.toml");
+        if above.is_file() {
+            add_file(&above, inputs)?;
         }
     }
     Ok(())
@@ -242,10 +289,13 @@ fn reach<'a>(metadata: &'a Value, root: &'a str) -> BTreeSet<&'a str> {
     found
 }
 
-/// What cargo knows of the workspace: for the browser and for `host`, where build scripts and macros run.
-fn metadata(host: &str) -> Result<Value, String> {
+/// What cargo knows of the workspace: for the browser and for `host`, where build scripts and macros run. Without the
+/// build's `features` the packages that only they bring in would be missing. The default ones are always on here: a
+/// package too many does no harm.
+fn metadata(host: &str, features: Option<&str>) -> Result<Value, String> {
     let out = Command::new("cargo")
         .args(["metadata", "--locked", "--format-version", "1", "--filter-platform", TARGET, "--filter-platform", host])
+        .args(features.into_iter().flat_map(|features| ["--features", features]))
         .stdin(Stdio::null())
         .stderr(Stdio::inherit())
         .output()
@@ -288,7 +338,7 @@ impl Key {
         add_settings(&cargo_home, &mut inputs)?;
         add_environment(&mut inputs)?;
 
-        let metadata = metadata(host)?;
+        let metadata = metadata(host, ask.features)?;
         let folder = |key: &str| metadata[key].as_str().map(PathBuf::from).ok_or_else(|| format!("cargo metadata has no {key}"));
         let workspace = folder("workspace_root")?;
         let mut targets = vec![folder("target_directory")?];
@@ -318,6 +368,7 @@ impl Key {
             }
             if package["source"].is_null() && reached.contains(id) {
                 walk(dir, true, &targets, &mut inputs)?;
+                add_workspace(manifest, &mut inputs)?;
             }
             packages.insert(id.to_string(), dir.to_path_buf());
         }
@@ -331,6 +382,8 @@ impl Key {
             add_variable(variable, &mut inputs);
         } else if let Some(file) = name.strip_prefix(FILE) {
             add_file(Path::new(file), &mut inputs).ok()?;
+        } else if let Some(place) = name.strip_prefix(PLACE) {
+            add_place(Path::new(place), &mut inputs).ok()?;
         } else {
             let mut tree = Inputs::new();
             walk(Path::new(name.strip_prefix(TREE)?), false, &self.targets, &mut tree).ok()?;

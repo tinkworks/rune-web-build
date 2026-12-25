@@ -13,7 +13,7 @@ use std::time::SystemTime;
 use serde_json::Value;
 
 use crate::build::name_and_version;
-use crate::key::{FILE, Inputs, Key, TREE, add_file, add_variable, digest, real, text, walk};
+use crate::key::{FILE, Inputs, Key, TREE, add_file, add_place, add_variable, digest, real, text, walk};
 
 /// A line of cargo's output that [`tracked`] needs.
 pub(crate) fn message(line: &str) -> Option<Value> {
@@ -89,7 +89,7 @@ fn notes_of(artifact: &Value) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
     }
     let stem = output.file_stem().unwrap_or_default().to_string_lossy();
     // Only libraries have `lib` before the name, and wasm ones don't.
-    let names = [dir.join(format!("{stem}.d")), dir.join(format!("{}.d", stem.trim_start_matches("lib")))];
+    let names = [dir.join(format!("{stem}.d")), dir.join(format!("{}.d", stem.strip_prefix("lib").unwrap_or(&stem)))];
     let note = names.into_iter().find(|p| p.is_file()).ok_or_else(missing)?;
     if dir.file_name().is_some_and(|d| d == "out" || d == "deps") {
         return Ok((vec![note], Vec::new()));
@@ -165,6 +165,7 @@ pub(crate) fn tracked(messages: &[Value], key: &Key, start: SystemTime) -> Resul
         let Some(real) = real(&file)? else {
             return Err(format!("cargo watches {}, which is not there: it runs that build script every time", plain.display()));
         };
+        add_place(&file, &mut found)?;
         let mut now = Inputs::new();
         if real.is_dir() {
             walk(&real, false, &key.targets, &mut now)?;
