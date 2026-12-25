@@ -426,6 +426,46 @@ fn a_link_outside_the_packages_that_leads_elsewhere_gives_a_new_key() {
     }
 }
 
+/// `app/src/../data.txt` is `common/data.txt` when `app/src` is a link, though there is an `app/data.txt` too.
+#[test]
+fn a_step_back_out_of_a_linked_folder_is_the_file_that_was_read() {
+    let fake = Fake::new("linked-step-back");
+    let w = fake.at("w");
+    write(&w.join("common/src/lib.rs"), "");
+    write(&w.join("common/data.txt"), "1");
+    write(&w.join("app/data.txt"), "1");
+    fs::remove_dir_all(w.join("app/src")).expect("remove folder");
+    relink(&w.join("app/src"), "../common/src");
+    let release = w.join("target/wasm32-unknown-unknown/release");
+    let note = format!("{}: app/src/lib.rs app/src/../data.txt\n", release.join("app.wasm").display());
+    write(&release.join("app.d"), &note);
+    fake.builds_anew("the first build");
+    fake.reuses("nothing changed");
+    append(&w.join("common/data.txt"), "2");
+    fake.builds_anew("the file that was read");
+    fake.reuses("the file that was read");
+}
+
+#[test]
+fn a_file_behind_a_link_in_the_output_of_a_build_script_is_in_the_key() {
+    let fake = Fake::new("linked-output");
+    let w = fake.at("w");
+    let release = w.join("target/wasm32-unknown-unknown/release");
+    let out = release.join("build/dep/1/out");
+    write(&w.join("assets/x.txt"), "1");
+    write(&out.join("made.rs"), "");
+    relink(&out.join("assets"), w.join("assets").to_str().expect("UTF-8"));
+    // What a script really makes is new after each build, and no input.
+    write(&fake.at("says/build"), "echo x >> \"$ROOT/w/target/wasm32-unknown-unknown/release/build/dep/1/out/made.rs\"");
+    let (module, out) = (release.join("app.wasm"), out.display());
+    write(&release.join("app.d"), &format!("{}: app/src/lib.rs {out}/made.rs {out}/assets/x.txt\n", module.display()));
+    fake.builds_anew("the first build");
+    fake.reuses("nothing changed");
+    append(&w.join("assets/x.txt"), "2");
+    fake.builds_anew("the file behind the link");
+    fake.reuses("the file behind the link");
+}
+
 #[test]
 fn a_manifest_that_a_package_inherits_from_is_in_the_key() {
     let fake = Fake::new("inherits");

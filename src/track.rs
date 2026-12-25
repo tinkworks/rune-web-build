@@ -159,10 +159,19 @@ pub(crate) fn tracked(messages: &[Value], key: &Key, start: SystemTime) -> Resul
     let known = [key.cargo_home.join("registry"), key.cargo_home.join("git")];
     for file in files {
         let plain = plain(&file);
-        if known.iter().chain(&generated).any(|dir| plain.starts_with(dir)) {
+        let there = real(&file)?;
+        // A link in one of these folders can lead out of it, to a file that nothing pins and no build makes.
+        let mut is_in = false;
+        for dir in known.iter().chain(&generated).filter(|dir| plain.starts_with(dir)) {
+            is_in |= match (&there, real(dir)?) {
+                (Some(there), Some(dir)) => there.starts_with(dir),
+                _ => true,
+            };
+        }
+        if is_in {
             continue;
         }
-        let Some(real) = real(&file)? else {
+        let Some(real) = there else {
             return Err(format!("cargo watches {}, which is not there: it runs that build script every time", plain.display()));
         };
         add_place(&file, &mut found)?;
@@ -171,7 +180,8 @@ pub(crate) fn tracked(messages: &[Value], key: &Key, start: SystemTime) -> Resul
             walk(&real, false, &key.targets, &mut now)?;
             unchanged_since(start, &now)?;
             found.insert(format!("{TREE}{}", text(&real)?), digest(&now));
-        } else if ![&real, &plain].iter().any(|p| text(p).is_ok_and(|p| key.inputs.contains_key(&format!("{FILE}{p}")))) {
+        } else if !key.inputs.contains_key(&format!("{FILE}{}", text(&real)?)) {
+            // Only the real path tells: behind a linked folder, `..` in the text can name another file.
             add_file(&real, &mut now)?;
             unchanged_since(start, &now)?;
             found.append(&mut now);
