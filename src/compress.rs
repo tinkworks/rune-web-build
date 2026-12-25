@@ -3,6 +3,7 @@
 
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
+use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -86,24 +87,11 @@ fn compress_one(path: &Path, codec: Codec, check: Check) -> Result<(u64, Duratio
     Ok((size, elapsed))
 }
 
-/// Compresses every wasm, script, manifest and font under `dir`, the biggest jobs first so they overlap
-/// instead of waiting in a queue behind small ones. Errors if there is nothing to compress.
-pub(crate) fn compress_all(dir: &Path, check: Check) -> Result<Vec<Sized>, Failure> {
-    let mut paths = Vec::new();
-    files(dir, &mut paths)?;
-    if paths.is_empty() {
-        return Err(Failure::new(Code::Io, format!("nothing to compress under {}", dir.display())));
-    }
-    let mut jobs = Vec::new();
-    for path in &paths {
-        let raw = fs::metadata(path).map_err(|e| io("cannot read", path, &e))?.len();
-        jobs.push((raw, path.clone(), Codec::Gzip));
-        jobs.push((raw, path.clone(), Codec::Brotli));
-    }
-    jobs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-
+/// Does `work` for every job, in their order, on every core. After an error or a panic no further job starts, and it
+/// is the error returned: a panic must not end the process, whose exit code would then look like cargo's.
+fn side_by_side<J: Sync, T: Send>(jobs: &[J], work: impl Fn(&J) -> Result<T, Failure> + Sync) -> Result<Vec<T>, Failure> {
     let next = AtomicUsize::new(0);
-    let done: Mutex<Vec<(PathBuf, Codec, u64, Duration)>> = Mutex::new(Vec::new());
+    let done: Mutex<Vec<T>> = Mutex::new(Vec::new());
     let failed: Mutex<Option<Failure>> = Mutex::new(None);
     let workers = thread::available_parallelism().map_or(1, usize::from).min(jobs.len());
     thread::scope(|scope| {
@@ -111,14 +99,17 @@ pub(crate) fn compress_all(dir: &Path, check: Check) -> Result<Vec<Sized>, Failu
             scope.spawn(|| {
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
-                    let Some((_, path, codec)) = jobs.get(i) else { return };
+                    let Some(job) = jobs.get(i) else { return };
                     if failed.lock().is_ok_and(|f| f.is_some()) {
                         return;
                     }
-                    match compress_one(path, *codec, check) {
-                        Ok((size, time)) => {
+                    // Nothing a job was changing is used after its panic: the whole folder goes.
+                    let result = panic::catch_unwind(AssertUnwindSafe(|| work(job)))
+                        .unwrap_or_else(|_| Err(Failure::new(Code::Io, "a compression thread panicked; what it said is above")));
+                    match result {
+                        Ok(result) => {
                             if let Ok(mut done) = done.lock() {
-                                done.push((path.clone(), *codec, size, time));
+                                done.push(result);
                             }
                         }
                         Err(e) => {
@@ -135,7 +126,29 @@ pub(crate) fn compress_all(dir: &Path, check: Check) -> Result<Vec<Sized>, Failu
     if let Some(e) = failed.into_inner().ok().flatten() {
         return Err(e);
     }
-    let done = done.into_inner().unwrap_or_default();
+    Ok(done.into_inner().unwrap_or_default())
+}
+
+/// Compresses every wasm, script, manifest and font under `dir`, the biggest jobs first so they overlap
+/// instead of waiting in a queue behind small ones. Errors if there is nothing to compress.
+pub(crate) fn compress_all(dir: &Path, check: Check) -> Result<Vec<Sized>, Failure> {
+    let mut paths = Vec::new();
+    files(dir, &mut paths)?;
+    if paths.is_empty() {
+        return Err(Failure::new(Code::Io, format!("nothing to compress under {}", dir.display())));
+    }
+    let mut jobs = Vec::new();
+    for path in &paths {
+        let raw = fs::metadata(path).map_err(|e| io("cannot read", path, &e))?.len();
+        jobs.push((raw, path.clone(), Codec::Gzip));
+        jobs.push((raw, path.clone(), Codec::Brotli));
+    }
+    jobs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+    let done = side_by_side(&jobs, |(_, path, codec)| {
+        let (size, time) = compress_one(path, *codec, check)?;
+        Ok((path.clone(), *codec, size, time))
+    })?;
     paths.sort();
     let mut sized = Vec::new();
     for path in paths {
@@ -148,4 +161,36 @@ pub(crate) fn compress_all(dir: &Path, check: Check) -> Result<Vec<Sized>, Failu
         sized.push(Sized { path: rel, raw, gzip, brotli, gzip_time, brotli_time });
     }
     Ok(sized)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Code, Failure, side_by_side};
+
+    #[test]
+    fn every_job_is_done_once() {
+        let jobs: Vec<u32> = (0..100).collect();
+        let mut done = side_by_side(&jobs, |job| Ok(*job)).expect("no job fails");
+        done.sort_unstable();
+        assert_eq!(done, jobs);
+    }
+
+    #[test]
+    fn a_panic_in_one_job_is_an_error_not_the_end_of_the_process() {
+        for bad in [0, 5, 9] {
+            let failure = side_by_side(&(0..10).collect::<Vec<u32>>(), |job| {
+                assert_ne!(*job, bad, "on purpose");
+                Ok(*job)
+            })
+            .expect_err("a job panicked");
+            assert_eq!(failure.code, Code::Io as u8, "job {bad}: {failure}");
+            assert!(failure.message.contains("panicked"), "job {bad}: {failure}");
+        }
+    }
+
+    #[test]
+    fn the_error_of_a_job_is_kept() {
+        let failure = side_by_side(&[1], |_| Err::<(), _>(Failure::new(Code::NotOurs, "moved"))).expect_err("the job failed");
+        assert_eq!((failure.code, failure.message.as_str()), (Code::NotOurs as u8, "moved"));
+    }
 }
