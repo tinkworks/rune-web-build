@@ -347,6 +347,72 @@ fn text_report_says_when_wasm_opt_did_not_run() {
     assert!(text.contains("app_bg.wasm") && text.contains("300,000"), "{text}");
 }
 
+/// A budget with one limit for the module [`Sandbox::good_cargo`] makes, 300,000 bytes raw.
+fn budget(sb: &Sandbox, file: &str, raw: u64) {
+    let text = format!(r#"{{"files":[{{"path":"{file}","raw_bytes":{raw},"gzip_bytes":300000,"brotli_bytes":300000}}]}}"#);
+    fs::write(sb.proj().join("budget.json"), text).expect("write budget");
+}
+
+#[test]
+fn a_bundle_within_its_budget_passes_and_the_report_says_what_has_no_limit() {
+    let sb = Sandbox::new("budget-within");
+    sb.good_cargo().good_bindgen();
+    budget(&sb, "app_bg.wasm", 300_000);
+    let out = sb.run(&["build", "-p", "app", "--out", "web", "--budget", "budget.json"], true);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("budget: 1 file within the limits in budget.json\nno limit for app.js\n"), "{text}");
+    assert!(sb.out_dir().join("app_bg.wasm").is_file());
+
+    let out = sb.run(&["build", "-p", "app", "--out", "web", "--budget", "budget.json", "--json"], true);
+    let report: Value = serde_json::from_slice(&out.stdout).expect("stdout is JSON");
+    assert_eq!(report["budget"], serde_json::json!({ "file": "budget.json", "files_checked": 1, "files_without_limit": ["app.js"] }));
+
+    let out = sb.run(&["build", "-p", "app", "--out", "web"], true);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("budget: not checked"), "no budget must not read as a passed one");
+}
+
+#[test]
+fn a_file_over_its_budget_is_exit_16_and_names_the_growth() {
+    let sb = Sandbox::new("budget-over");
+    sb.old_bundle();
+    sb.good_cargo().good_bindgen();
+    budget(&sb, "app_bg.wasm", 298_766);
+    let out = sb.run(&["build", "-p", "app", "--out", "web", "--budget", "budget.json"], true);
+    assert_eq!(out.status.code(), Some(16), "{}", stderr(&out));
+    assert!(stderr(&out).contains("app_bg.wasm: raw 300,000 B, limit 298,766 B, 1,234 B over"), "{}", stderr(&out));
+    assert!(out.stdout.is_empty(), "no report of a build that failed");
+    sb.nothing_left_behind();
+}
+
+#[test]
+fn a_budget_that_cannot_be_used_is_exit_17_and_cargo_never_runs() {
+    for text in [None, Some("{\"files\":[]}"), Some("not json")] {
+        let sb = Sandbox::new("budget-bad");
+        sb.old_bundle();
+        sb.cargo("touch \"$PWD/cargo-ran\"").good_bindgen();
+        if let Some(text) = text {
+            fs::write(sb.proj().join("budget.json"), text).expect("write budget");
+        }
+        let out = sb.run(&["build", "-p", "app", "--out", "web", "--budget", "budget.json"], true);
+        assert_eq!(out.status.code(), Some(17), "{text:?}: {}", stderr(&out));
+        assert!(stderr(&out).contains("cannot use the budget budget.json"), "{text:?}: {}", stderr(&out));
+        assert!(!sb.proj().join("cargo-ran").exists(), "{text:?}");
+        sb.nothing_left_behind();
+    }
+}
+
+#[test]
+fn a_budget_for_a_file_the_bundle_does_not_have_is_exit_17() {
+    let sb = Sandbox::new("budget-missing");
+    sb.good_cargo().good_bindgen();
+    budget(&sb, "renamed_bg.wasm", 300_000);
+    let out = sb.run(&["build", "-p", "app", "--out", "web", "--budget", "budget.json"], true);
+    assert_eq!(out.status.code(), Some(17), "{}", stderr(&out));
+    assert!(stderr(&out).contains("renamed_bg.wasm: has a limit, but is not"), "{}", stderr(&out));
+    sb.nothing_left_behind();
+}
+
 /// The real thing: cargo builds `tests/fixtures/hello` for wasm32-unknown-unknown and the real wasm-bindgen of
 /// its lockfile runs. It fails, not skips, where either is missing: CI installs both.
 #[test]
@@ -361,7 +427,7 @@ level=$1; while [ $# -gt 3 ]; do shift; done; echo \"$level\" > \"$OPT_LOG\"; cp
     let path = format!("{}:{}", sb.root.join("bin").display(), std::env::var("PATH").expect("PATH"));
     let out_dir = sb.root.join("bundle");
     let out = Command::new(BIN)
-        .args(["build", "-p", "hello", "--json", "--opt", "s", "--out"])
+        .args(["build", "-p", "hello", "--json", "--opt", "s", "--budget", "budget.json", "--out"])
         .arg(&out_dir)
         .current_dir(&fixture)
         .env("PATH", path)
@@ -386,6 +452,7 @@ level=$1; while [ $# -gt 3 ]; do shift; done; echo \"$level\" > \"$OPT_LOG\"; cp
     let report: Value = serde_json::from_slice(&out.stdout).expect("stdout is JSON");
     assert_eq!(report["wasm_bindgen"], "0.2.129");
     assert_eq!(report["profile"], "release");
+    assert_eq!(report["budget"]["files_checked"], 2, "the fixture's checked-in budget");
 }
 
 /// The real `wasm-opt` too, with the flags the tool gives it, on a module that uses what those flags allow. It

@@ -34,6 +34,10 @@ pub(crate) enum Code {
     NotOurs = 14,
     /// Another build, or a program it started, is writing to the same output folder.
     Busy = 15,
+    /// A file of the bundle is larger than its limit in the budget.
+    OverBudget = 16,
+    /// The budget can't be read, or would leave something unchecked: it names a file the bundle doesn't have.
+    BadBudget = 17,
 }
 
 #[derive(Debug)]

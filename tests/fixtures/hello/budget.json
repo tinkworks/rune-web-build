@@ -1,0 +1,6 @@
+{
+  "files": [
+    { "path": "hello.js", "raw_bytes": 8000, "gzip_bytes": 3000, "brotli_bytes": 3000 },
+    { "path": "hello_bg.wasm", "raw_bytes": 20000, "gzip_bytes": 9000, "brotli_bytes": 8000 }
+  ]
+}

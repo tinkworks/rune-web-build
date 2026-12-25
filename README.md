@@ -2,8 +2,8 @@
 
 Builds a Rune app for the browser, checks its size against a budget, and checks that it starts.
 
-**Status:** `build` works: it compiles a package for the browser, runs `wasm-bindgen`, optionally `wasm-opt`, and writes
-gzip and Brotli copies. The size budget, the boot check and the reuse key are not built yet; the plan is in
+**Status:** `build` works: it compiles a package for the browser, runs `wasm-bindgen`, optionally `wasm-opt`, writes gzip
+and Brotli copies, and checks a size budget. The boot check and the reuse key are not built yet; the plan is in
 [AGENTS.md](AGENTS.md).
 
 ## What it will answer
@@ -48,6 +48,7 @@ rune-web-build build -p mek-app --out target/web --json
   file, in parallel on every core. These are mek's levels.
 - The report, as text or `--json`, has each step's time and, per file, raw, gzip and Brotli bytes and the time each
   copy took.
+- `--budget FILE` checks each file's size against a limit: see [Size budget](#size-budget).
 - The module is the artifact cargo reports for the package asked for with `-p`: its `cdylib` library, or the binary named by
   `--bin`. A wasm file built for a dependency, or for another target of the package, is never taken for it. `--name`
   must be one file name (no `/` or `\`, not starting with `.` or `-`); the module has to be among the compressed files.
@@ -55,6 +56,32 @@ rune-web-build build -p mek-app --out target/web --json
 - The bundle is written to `<out>.partial` and renamed to `<out>` when everything is done. Once the build has that folder,
   the earlier bundle is removed before anything else is checked, so a build that fails after that leaves no folder and no
   old bundle that looks new. A usage error (exit 2) happens before anything is touched.
+
+### Size budget
+
+`--budget FILE` reads a JSON file, meant to be checked in, with the most bytes each file of the bundle may have:
+
+```json
+{
+  "files": [
+    { "path": "app_bg.wasm", "raw_bytes": 14100000, "gzip_bytes": 5500000, "brotli_bytes": 4100000 }
+  ]
+}
+```
+
+The entries are named as in the `--json` report, so today's sizes make a first budget:
+
+```bash
+rune-web-build build -p mek-app --out target/web --json |
+  jq '{files: [.files[] | {path, raw_bytes, gzip_bytes, brotli_bytes}]}' > web-budget.json
+```
+
+- A file larger than a limit is exit 16. The message names every such file with its size, the limit and the bytes over it. As
+  after any failed build there is no bundle; build without `--budget` to look at one.
+- A file at its limit passes. A file of the bundle that the budget doesn't name also passes, and the report says it has no limit.
+- The budget is read before cargo starts. One that can't be read, has a key the tool doesn't know, lacks one of the three limits, names
+  a file twice or names none is exit 17. So is one that names a file the bundle doesn't have (only the `.wasm`, `.js`, `.json` and `.ttf`
+  files have sizes in the report), unless another file is over its limit: then it is exit 16 and the message has both.
 
 ### What it touches beside `--out`
 
@@ -104,6 +131,8 @@ rune-web-build build -p mek-app --out target/web --json
 | 13 | Reading or writing the bundle failed, or there was nothing to compress |
 | 14 | `--out` or `<out>.partial` is something this tool didn't write: nothing was changed. Or one of them was moved, removed or replaced during the build: there is no bundle of this build, and what is there now was left |
 | 15 | Another build, or a program it started, is writing to the same `--out`; nothing was changed |
+| 16 | A file of the bundle is larger than its limit in `--budget`; the message names the file, the limit and the growth |
+| 17 | The `--budget` file can't be read or is not a valid budget, or it names a file the bundle doesn't have |
 | other | cargo's own exit code when `cargo build` fails (101 for a compile error), kept as it is |
 
 ## Measured
