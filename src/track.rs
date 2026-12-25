@@ -13,7 +13,7 @@ use std::time::SystemTime;
 use serde_json::Value;
 
 use crate::build::name_and_version;
-use crate::key::{FILE, Inputs, Key, TREE, add_file, add_place, add_variable, digest, real, text, walk};
+use crate::key::{As, ENTRY, FILE, Inputs, Key, TREE, add_file, add_place, add_variable, digest, real, text, walk};
 
 /// A line of cargo's output that [`tracked`] needs.
 pub(crate) fn message(line: &str) -> Option<Value> {
@@ -124,6 +124,18 @@ fn unchanged_since(start: SystemTime, inputs: &Inputs) -> Result<(), String> {
     Ok(())
 }
 
+/// The same for `watched` and the folders in it: something came, went or got another name. A folder that holds one of
+/// `written` can't tell, since the build itself makes and removes those.
+fn folders_unchanged_since(start: SystemTime, watched: &Path, inputs: &Inputs, written: &[PathBuf]) -> Result<(), String> {
+    let inside = inputs.keys().filter_map(|name| name.strip_prefix(ENTRY)).map(Path::new);
+    for folder in inside.chain([watched]).filter(|folder| !written.iter().any(|w| w.parent() == Some(folder))) {
+        if !fs::metadata(folder).and_then(|m| m.modified()).is_ok_and(|changed| is_before(changed, start)) {
+            return Err(format!("{} was changed during the build", folder.display()));
+        }
+    }
+    Ok(())
+}
+
 /// What the build that said `messages`, begun at `start`, read beside the inputs in `key`.
 pub(crate) fn tracked(messages: &[Value], key: &Key, start: SystemTime) -> Result<Inputs, String> {
     let (mut files, mut variables, mut generated) = (BTreeSet::new(), BTreeSet::new(), Vec::new());
@@ -177,8 +189,9 @@ pub(crate) fn tracked(messages: &[Value], key: &Key, start: SystemTime) -> Resul
         add_place(&file, &mut found)?;
         let mut now = Inputs::new();
         if real.is_dir() {
-            walk(&real, false, &key.targets, &mut now)?;
+            walk(&real, As::Watched, &key.written, &mut now)?;
             unchanged_since(start, &now)?;
+            folders_unchanged_since(start, &real, &now, &key.written)?;
             found.insert(format!("{TREE}{}", text(&real)?), digest(&now));
         } else if !key.inputs.contains_key(&format!("{FILE}{}", text(&real)?)) {
             // Only the real path tells: behind a linked folder, `..` in the text can name another file.

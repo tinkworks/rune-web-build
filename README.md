@@ -124,7 +124,8 @@ What is in the key:
   the workspace that yours doesn't use can change without a new build.
 - Files outside of these folders that the package includes, and the files, folders and variables that build scripts ask cargo to watch,
   also those of `env!` and `option_env!`. They are read from the notes rustc and cargo leave for each crate. If the path goes through a
-  link, where it leads is in the key too.
+  link, where it leads is in the key too. Of a folder that a build script watches, everything in it counts, empty folders too, but for
+  cargo's target folders and the bundle that is being built.
 - Cargo's config files, the toolchain files, and the files and programs these name, such as a wrapper or a linker.
 - The versions of cargo and rustc, and the bytes and version of `wasm-bindgen`, `wasm-opt`, `rune` and this tool.
 - The flags, but for `--out`, `--budget` and `--json`. The budget of this run is checked against the bundle, reused or not.

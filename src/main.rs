@@ -152,7 +152,7 @@ fn out_folder(out: PathBuf) -> Result<PathBuf, String> {
 fn build(args: &BuildArgs) -> Result<Report, Failure> {
     let staging = bundle::Staging::begin(&args.out)?;
     let start = Instant::now();
-    let ask = ask(args);
+    let ask = ask(args, [staging.out(), staging.dir()].map(Path::to_path_buf));
     let key = Key::read(&ask);
     let earlier = key.as_ref().map_err(String::clone).and_then(|key| reuse::earlier(staging.out(), key));
     let time = start.elapsed();
@@ -179,7 +179,7 @@ fn build(args: &BuildArgs) -> Result<Report, Failure> {
 
 /// What the bundle depends on in `args`. Every flag is named here, so that a new one doesn't compile until it is
 /// decided whether it belongs in the key.
-fn ask(args: &BuildArgs) -> Ask<'_> {
+fn ask(args: &BuildArgs, own: [PathBuf; 2]) -> Ask<'_> {
     let BuildArgs { package, bin, features, no_default_features, profile, opt, name, names, split, chunk_tag, out: _, budget: _, json: _ } =
         args;
     let optional = |value: &Option<String>| value.as_ref().map_or_else(|| "none".to_string(), |v| format!("={v}"));
@@ -206,6 +206,7 @@ fn ask(args: &BuildArgs) -> Ask<'_> {
             ("--chunk-tag", optional(chunk_tag)),
         ],
         programs,
+        own,
     }
 }
 

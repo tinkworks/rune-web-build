@@ -466,6 +466,65 @@ fn a_file_behind_a_link_in_the_output_of_a_build_script_is_in_the_key() {
     fake.reuses("the file behind the link");
 }
 
+/// Cargo looks at everything in a folder that a build script watches, also at what is no input in a package's folder.
+#[test]
+fn everything_in_a_folder_that_a_build_script_watches_is_in_the_key() {
+    let fake = Fake::new("watched");
+    let watched = fake.at("w/shared/watched");
+    let marker = "rune-web-build 0.1.0\n";
+    for (file, text) in [("gen/CACHEDIR.TAG", ""), (".git/HEAD", ""), ("package/Cargo.toml", ""), ("bundle/.rune-web-build", marker)] {
+        write(&watched.join(file), text);
+        write(&watched.join(file).with_file_name("x.txt"), "1");
+    }
+    fake.builds_anew("the first build");
+    fake.reuses("nothing changed");
+    for folder in ["gen", ".git", "package", "bundle"] {
+        append(&watched.join(folder).join("x.txt"), "2");
+        fake.builds_anew(folder);
+        fake.reuses(folder);
+    }
+}
+
+#[test]
+fn an_empty_folder_in_a_folder_that_a_build_script_watches_is_in_the_key() {
+    let fake = Fake::new("watched-empty");
+    let watched = fake.at("w/shared/watched");
+    fake.builds_anew("the first build");
+    fake.reuses("nothing changed");
+    fs::create_dir_all(watched.join("new/deep")).expect("make folder");
+    fake.builds_anew("folders came");
+    fake.reuses("folders came");
+    fs::rename(watched.join("new/deep"), watched.join("new/other")).expect("rename");
+    fake.builds_anew("one has another name");
+    fake.reuses("one has another name");
+    fs::remove_dir(watched.join("new/other")).expect("remove folder");
+    fake.builds_anew("one went");
+    fake.reuses("one went");
+}
+
+/// What this build and cargo write in a watched folder is no input: else such a build would never be reused.
+#[test]
+fn the_output_of_the_build_in_a_folder_that_a_build_script_watches_is_not_in_the_key() {
+    let fake = Fake::new("watched-output");
+    write(&fake.at("w/target/wasm32-unknown-unknown/release/build/dep/1/run/stdout"), "cargo::rerun-if-changed=..\n");
+    write(&fake.at("says/build"), "echo x >> \"$ROOT/w/target/log\"");
+    fake.builds_anew("the first build");
+    fake.reuses("nothing changed");
+    append(&fake.at("w/other/src/lib.rs"), "// 2");
+    fake.builds_anew("a file beside the output");
+    fake.reuses("a file beside the output");
+}
+
+/// The build script may have listed the folder before the change, and the key would have what came after it.
+#[test]
+fn a_watched_folder_that_changes_during_the_build_is_not_reused() {
+    let fake = Fake::new("watched-meanwhile");
+    write(&fake.at("says/build"), "/bin/mkdir \"$ROOT/w/shared/watched/new\"");
+    let report = report(&fake.run(&[]));
+    let why = report["key"]["why"].as_str().expect("why");
+    assert!(report["key"]["digest"].is_null() && why.contains("was changed during the build"), "{why}");
+}
+
 #[test]
 fn a_manifest_that_a_package_inherits_from_is_in_the_key() {
     let fake = Fake::new("inherits");

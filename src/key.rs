@@ -41,6 +41,8 @@ pub(crate) const TREE: &str = "tree ";
 pub(crate) const VARIABLE: &str = "variable ";
 pub(crate) const PLACE: &str = "place ";
 const LINK: &str = "link ";
+/// In a [`TREE`] only: what is there and is neither a file nor a link.
+pub(crate) const ENTRY: &str = "entry ";
 
 /// Variables with these at the start can change what cargo and the other programs write.
 const READ: [&str; 9] =
@@ -65,6 +67,8 @@ pub(crate) struct Ask<'a> {
     pub(crate) flags: Vec<(&'static str, String)>,
     /// The programs the build runs after cargo.
     pub(crate) programs: Vec<&'static str>,
+    /// The folders this build writes to: the bundle's, and the one it works in.
+    pub(crate) own: [PathBuf; 2],
 }
 
 /// The inputs known before cargo runs, and where things are.
@@ -74,8 +78,8 @@ pub(crate) struct Key {
     pub(crate) cargo_home: PathBuf,
     /// The folder of each package, by its id.
     pub(crate) packages: BTreeMap<String, PathBuf>,
-    /// Cargo's own output folders.
-    pub(crate) targets: Vec<PathBuf>,
+    /// Cargo's output folders and this build's own.
+    pub(crate) written: Vec<PathBuf>,
 }
 
 pub(crate) fn sha256(bytes: impl AsRef<[u8]>) -> String {
@@ -115,25 +119,37 @@ pub(crate) fn add_variable(name: &str, inputs: &mut Inputs) {
     inputs.insert(format!("{VARIABLE}{name}"), sha256(value));
 }
 
-/// Adds every file under `dir`. Left out are folders that hold what a build writes (cargo's, and bundles of this
-/// tool), `.git`, and with `one_package` other packages inside this one, as cargo does; those the build reaches are
-/// added on their own. If a build does read a file in one of these, [`crate::track`] finds it.
+/// What a folder is walked as, which decides what in it is left out.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum As {
+    /// Without what any build writes (cargo's folders, and bundles of this tool), `.git`, and other packages inside this
+    /// one; those the build reaches are added on their own. A file in one of these that rustc read, or that a build
+    /// script names, is found by [`crate::track`].
+    Package,
+    /// The same, but with the packages in it.
+    Bundle,
+    /// A folder that a build script watches. Cargo looks at all of it, so only the folders in `written` are left out, and
+    /// a folder counts even when it is empty.
+    Watched,
+}
+
+/// Adds every file under `dir`, but for the folders in `written` and those that `walked` leaves out.
 ///
 /// Cargo follows links to folders, and so does this. What is behind one is named by its real path, so that it doesn't
 /// matter which of several links is met first.
-pub(crate) fn walk(dir: &Path, one_package: bool, targets: &[PathBuf], inputs: &mut Inputs) -> Result<(), String> {
-    walk_new(dir, one_package, targets, &mut BTreeSet::new(), inputs)
+pub(crate) fn walk(dir: &Path, walked: As, written: &[PathBuf], inputs: &mut Inputs) -> Result<(), String> {
+    walk_new(dir, walked, written, &mut BTreeSet::new(), inputs)
 }
 
 /// [`walk`], where `linked` are the folders that a link already led to: links can go round in a circle.
-fn walk_new(dir: &Path, one_package: bool, targets: &[PathBuf], linked: &mut BTreeSet<PathBuf>, inputs: &mut Inputs) -> Result<(), String> {
+fn walk_new(dir: &Path, walked: As, written: &[PathBuf], linked: &mut BTreeSet<PathBuf>, inputs: &mut Inputs) -> Result<(), String> {
     let is_left_out = |path: &Path| {
-        let written = targets.iter().any(|t| t == path) || path.join("CACHEDIR.TAG").exists() || bundle::is_ours(path);
-        let other = one_package && path.join("Cargo.toml").exists();
-        written || other || path.file_name().is_some_and(|name| name == ".git")
+        let made = || path.join("CACHEDIR.TAG").exists() || bundle::is_ours(path) || path.file_name().is_some_and(|name| name == ".git");
+        let other = || walked == As::Package && path.join("Cargo.toml").exists();
+        written.iter().any(|w| w == path) || (walked != As::Watched && (made() || other()))
     };
-    // A link can lead right into the middle of cargo's output.
-    let is_output = |path: &Path| targets.iter().any(|t| path.starts_with(t) && !dir.starts_with(t));
+    // A link can lead right into the middle of a build's output.
+    let is_output = |path: &Path| written.iter().any(|w| path.starts_with(w) && !dir.starts_with(w));
     for entry in fs::read_dir(dir).map_err(|e| cannot(dir, &e))? {
         let entry = entry.map_err(|e| cannot(dir, &e))?;
         let path = entry.path();
@@ -149,12 +165,17 @@ fn walk_new(dir: &Path, one_package: bool, targets: &[PathBuf], linked: &mut BTr
             } else if let Some(end) = end.filter(|end| end.is_dir() && !is_left_out(&path) && !is_left_out(end) && !is_output(end))
                 && linked.insert(end.clone())
             {
-                walk_new(&end, one_package, targets, linked, inputs)?;
+                walk_new(&end, walked, written, linked, inputs)?;
             }
         } else if kind.is_file() {
             add_file(&path, inputs)?;
-        } else if kind.is_dir() && !is_left_out(&path) {
-            walk_new(&path, one_package, targets, linked, inputs)?;
+        } else if !is_left_out(&path) {
+            if walked == As::Watched {
+                inputs.insert(format!("{ENTRY}{}", text(&path)?), sha256(""));
+            }
+            if kind.is_dir() {
+                walk_new(&path, walked, written, linked, inputs)?;
+            }
         }
     }
     Ok(())
@@ -341,10 +362,13 @@ impl Key {
         let metadata = metadata(host, ask.features)?;
         let folder = |key: &str| metadata[key].as_str().map(PathBuf::from).ok_or_else(|| format!("cargo metadata has no {key}"));
         let workspace = folder("workspace_root")?;
-        let mut targets = vec![folder("target_directory")?];
-        targets.extend(folder("build_directory"));
+        let mut written = vec![folder("target_directory")?];
+        written.extend(folder("build_directory"));
         // `OUT_DIR` is under it, and a package can put that into the module.
-        inputs.insert("folder of the build".to_string(), sha256(targets[0].as_os_str().as_encoded_bytes()));
+        inputs.insert("folder of the build".to_string(), sha256(written[0].as_os_str().as_encoded_bytes()));
+        for own in &ask.own {
+            written.push(place_of(own)?);
+        }
         add_file(&workspace.join("Cargo.lock"), &mut inputs)?;
         add_file(&workspace.join("Cargo.toml"), &mut inputs)?;
 
@@ -367,12 +391,12 @@ impl Key {
                 add_file(manifest, &mut inputs)?;
             }
             if package["source"].is_null() && reached.contains(id) {
-                walk(dir, true, &targets, &mut inputs)?;
+                walk(dir, As::Package, &written, &mut inputs)?;
                 add_workspace(manifest, &mut inputs)?;
             }
             packages.insert(id.to_string(), dir.to_path_buf());
         }
-        Ok(Self { inputs, workspace, cargo_home, packages, targets })
+        Ok(Self { inputs, workspace, cargo_home, packages, written })
     }
 
     /// The hash now of `name`, an input that [`crate::track`] found. `None` when it is gone or can't be read.
@@ -386,7 +410,7 @@ impl Key {
             add_place(Path::new(place), &mut inputs).ok()?;
         } else {
             let mut tree = Inputs::new();
-            walk(Path::new(name.strip_prefix(TREE)?), false, &self.targets, &mut tree).ok()?;
+            walk(Path::new(name.strip_prefix(TREE)?), As::Watched, &self.written, &mut tree).ok()?;
             return Some(digest(&tree));
         }
         inputs.remove(name)
@@ -400,6 +424,13 @@ pub(crate) fn real(path: &Path) -> Result<Option<PathBuf>, String> {
         Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(None),
         Err(e) => Err(cannot(path, &e)),
     }
+}
+
+/// The real path of `folder`, which may not be there yet; the folder it is in is.
+fn place_of(folder: &Path) -> Result<PathBuf, String> {
+    let above = folder.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let above = fs::canonicalize(above).map_err(|e| cannot(above, &e))?;
+    Ok(above.join(folder.file_name().unwrap_or_default()))
 }
 
 #[cfg(test)]

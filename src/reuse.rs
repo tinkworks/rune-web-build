@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use crate::bundle::{MARKER, SIGN, Staging};
 use crate::compress::Sized;
 use crate::failure::{Code, Failure};
-use crate::key::{FILE, Inputs, Key, digest, text, walk};
+use crate::key::{As, FILE, Inputs, Key, digest, text, walk};
 
 /// In a bundle that can be reused.
 pub(crate) const RECORD: &str = ".rune-web-build.key";
@@ -28,7 +28,7 @@ pub(crate) struct Made {
 /// The files of the bundle in `dir`, but for this tool's own, by their path in it.
 fn contents(dir: &Path) -> Result<Inputs, String> {
     let mut all = Inputs::new();
-    walk(dir, false, &[], &mut all)?;
+    walk(dir, As::Bundle, &[], &mut all)?;
     let mut contents = Inputs::new();
     for (name, hash) in all {
         // A bundle has no links; one in it is a change, and keeps its name.
