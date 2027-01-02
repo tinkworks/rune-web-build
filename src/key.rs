@@ -23,6 +23,7 @@ use std::env;
 use std::ffi::OsStr;
 use std::fs;
 use std::io::ErrorKind;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -83,9 +84,18 @@ pub(crate) struct Key {
     pub(crate) programs: Vec<PathBuf>,
     /// The folder of each package, by its id.
     pub(crate) packages: BTreeMap<String, PathBuf>,
-    /// By the folder of each path package that is built: the folders that [`walk`] left out there and cargo doesn't.
-    pub(crate) left_out: BTreeMap<PathBuf, BTreeSet<PathBuf>>,
+    /// By the folder of each path package that is built: what [`walk`] left out there.
+    pub(crate) left_out: BTreeMap<PathBuf, LeftOut>,
     pub(crate) written: Written,
+}
+
+/// The folders that a [`walk`] left out.
+#[derive(Default, PartialEq, Eq)]
+pub(crate) struct LeftOut {
+    /// Those a build made.
+    made: BTreeSet<PathBuf>,
+    /// `.git`, and those that are packages. In some of them cargo looks: [`Key::looked_at`].
+    passed_over: BTreeSet<PathBuf>,
 }
 
 /// The folders a build writes to.
@@ -141,8 +151,8 @@ pub(crate) enum As {
     /// Without what any build writes (cargo's folders, and bundles of this tool), `.git`, and other packages inside this
     /// one; those the build reaches are added on their own. A file in one of these that rustc read, or that a build
     /// script names, is found by [`crate::track`]. If a build script names nothing, cargo looks at the package's whole
-    /// folder, also at what builds wrote there or where a link leads: [`walk`] returns those folders, and `track` adds
-    /// them.
+    /// folder, also at what builds wrote there or where a link leads: [`walk`] returns what it left out, and `track` adds
+    /// what cargo looks at ([`Key::looked_at`]).
     Package,
     /// The same, but with the packages in it.
     Bundle,
@@ -157,12 +167,12 @@ pub(crate) enum As {
 /// Cargo follows links to folders, and so does this. What is behind one is named by its real path, so that it doesn't
 /// matter which of several links is met first.
 ///
-/// Returns the folders it left out because a build made them.
-pub(crate) fn walk(dir: &Path, walked: As, written: &Written, inputs: &mut Inputs) -> Result<BTreeSet<PathBuf>, String> {
+/// Returns the folders it left out, but for this build's own.
+pub(crate) fn walk(dir: &Path, walked: As, written: &Written, inputs: &mut Inputs) -> Result<LeftOut, String> {
     // Cargo passes over a folder with this name in a package's. Not over a link, if the package is in git and it isn't ignored.
     let mut met = Met { target: dir.join("target"), ..Met::default() };
     walk_new(dir, walked, written, &mut met, inputs)?;
-    Ok(met.made)
+    Ok(met.left_out)
 }
 
 /// The folders that a [`walk`] met.
@@ -170,8 +180,7 @@ pub(crate) fn walk(dir: &Path, walked: As, written: &Written, inputs: &mut Input
 struct Met {
     /// Those a link led to: links can go round in a circle.
     linked: BTreeSet<PathBuf>,
-    /// Those a build made, which were left out.
-    made: BTreeSet<PathBuf>,
+    left_out: LeftOut,
     /// The package's own target folder, if it has one.
     target: PathBuf,
 }
@@ -183,10 +192,11 @@ fn walk_new(dir: &Path, walked: As, written: &Written, met: &mut Met, inputs: &m
     }
     let target = met.target.clone();
     // Never an input here, whatever a build script says.
-    let is_apart = |path: &Path| {
-        written.own.iter().any(|w| w == path)
-            || (walked == As::Package && path == target && is_cargos(path) && !path.is_symlink())
-            || (walked != As::Watched && path.file_name().is_some_and(|name| name == ".git"))
+    let is_own = |path: &Path| {
+        written.own.iter().any(|w| w == path) || (walked == As::Package && path == target && is_cargos(path) && !path.is_symlink())
+    };
+    let is_passed_over = |path: &Path| {
+        (walked != As::Watched && path.file_name().is_some_and(|name| name == ".git"))
             || (walked == As::Package && path.join("Cargo.toml").exists())
     };
     // A link can lead right into the middle of a build's output.
@@ -207,10 +217,11 @@ fn walk_new(dir: &Path, walked: As, written: &Written, met: &mut Met, inputs: &m
             inputs.insert(format!("{LINK}{}", text(&path)?), sha256(ends.concat()));
             if path.is_file() {
                 add_file(&path, inputs)?;
-            } else if let Some(end) = end.filter(|end| end.is_dir() && !is_apart(&path) && !is_apart(end) && !leads_into(end, &written.own))
-            {
-                if is_made(&end) {
-                    met.made.insert(end);
+            } else if let Some(end) = end.filter(|end| end.is_dir() && !is_own(&path) && !is_own(end) && !leads_into(end, &written.own)) {
+                if is_passed_over(&path) || is_passed_over(&end) {
+                    met.left_out.passed_over.insert(end);
+                } else if is_made(&end) {
+                    met.left_out.made.insert(end);
                 } else if met.linked.insert(end.clone()) {
                     if walked == As::Watched {
                         inputs.insert(format!("{ENTRY}{}", text(&end)?), sha256(""));
@@ -220,10 +231,12 @@ fn walk_new(dir: &Path, walked: As, written: &Written, met: &mut Met, inputs: &m
             }
         } else if kind.is_file() {
             add_file(&path, inputs)?;
-        } else if is_apart(&path) {
+        } else if is_own(&path) {
             // Left out, and nothing to tell of.
+        } else if is_passed_over(&path) {
+            met.left_out.passed_over.insert(path);
         } else if is_made(&path) {
-            met.made.insert(path);
+            met.left_out.made.insert(path);
         } else {
             if walked == As::Watched {
                 inputs.insert(format!("{ENTRY}{}", text(&path)?), sha256(""));
@@ -244,6 +257,27 @@ pub(crate) fn watched<'a>(folders: impl IntoIterator<Item = &'a PathBuf>, writte
         walk(folder, As::Watched, written, &mut inputs)?;
     }
     Ok(inputs)
+}
+
+/// What `git ls-files` with `args` lists in the folder `dir`. `None` if that is in no work tree: then git doesn't run.
+fn git_lists(dir: &Path, args: &[&str]) -> Result<Option<BTreeSet<PathBuf>>, String> {
+    let real = fs::canonicalize(dir).map_err(|e| cannot(dir, &e))?;
+    if !dir.ancestors().chain(real.ancestors()).any(|above| above.join(".git").exists()) {
+        return Ok(None);
+    }
+    let failed = |why: String| format!("git can't say which files in {} cargo looks at for a build script: {why}", dir.display());
+    let mut git = Command::new("git");
+    // Cargo finds the repository by the folder alone, and so does this: a git hook has these set.
+    for variable in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"] {
+        git.env_remove(variable);
+    }
+    git.arg("-C").arg(dir).args(["-c", "core.fsmonitor=false", "ls-files", "-z"]).args(args);
+    let out = git.stdin(Stdio::null()).output().map_err(|e| failed(e.to_string()))?;
+    if !out.status.success() {
+        return Err(failed(String::from_utf8_lossy(&out.stderr).trim().to_string()));
+    }
+    let names = out.stdout.split(|byte| *byte == 0).filter(|name| !name.is_empty());
+    Ok(Some(names.map(|name| dir.join(OsStr::from_bytes(name))).collect()))
 }
 
 /// Adds the path that `path` leads to, for one written with links or `..`: it can lead elsewhere while the file it led
@@ -471,6 +505,31 @@ impl Key {
         Ok(Self { inputs, workspace, cargo_home, programs, packages, left_out, written })
     }
 
+    /// Everything in the folders `left_out` of the package in `package` that cargo looks at if its build script names
+    /// nothing. Cargo goes by what git lists there, if git tracks the package. Git is asked only if something was left out
+    /// that depends on it.
+    pub(crate) fn looked_at(&self, package: &Path, left_out: &LeftOut) -> Result<Inputs, String> {
+        let target = package.join("target");
+        if self.written.cargo.contains(&target) && git_lists(package, &["--cached", "--", "target"])?.is_some_and(|files| !files.is_empty())
+        {
+            return Err(format!("git tracks files in {}, and for a build script cargo looks at them there", target.display()));
+        }
+        let mut folders = left_out.made.clone();
+        let (git, packages): (Vec<_>, Vec<_>) = left_out.passed_over.iter().partition(|folder| folder.ends_with(".git"));
+        // With an `include` in the manifest, cargo looks at all files it names, also in there.
+        if !git.is_empty() && fs::read_to_string(package.join("Cargo.toml")).map_err(|e| cannot(package, &e))?.contains("include") {
+            folders.extend(git.into_iter().cloned());
+        }
+        // A folder is a package of its own for cargo only if git lists its manifest.
+        let listed = ["--cached", "--others", "--exclude-standard", "--", ":(glob)**/Cargo.toml"];
+        if !packages.is_empty()
+            && let Some(listed) = git_lists(package, &listed)?
+        {
+            folders.extend(packages.into_iter().filter(|folder| !listed.contains(&folder.join("Cargo.toml"))).cloned());
+        }
+        watched(&folders, &self.written)
+    }
+
     /// The hash now of `name`, an input that [`crate::track`] found. `None` when it is gone or can't be read.
     pub(crate) fn again(&self, name: &str) -> Option<String> {
         let mut inputs = Inputs::new();
@@ -481,7 +540,8 @@ impl Key {
         } else if let Some(place) = name.strip_prefix(PLACE) {
             add_place(Path::new(place), &mut inputs).ok()?;
         } else if let Some(package) = name.strip_prefix(LEFT_OUT) {
-            return Some(digest(&watched(self.left_out.get(Path::new(package))?, &self.written).ok()?));
+            let package = Path::new(package);
+            return Some(digest(&self.looked_at(package, self.left_out.get(package)?).ok()?));
         } else {
             return Some(digest(&watched([&PathBuf::from(name.strip_prefix(TREE)?)], &self.written).ok()?));
         }

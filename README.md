@@ -125,7 +125,7 @@ What is in the key:
 - If the build script of a package at a path prints neither `rerun-if-changed` nor `rerun-if-env-changed`, cargo looks at the package's
   whole folder. Then the folders with a `CACHEDIR.TAG` and the bundles in there are in the key too, also if git ignores them, but for
   this build's own. So a second target folder in such a package is hashed, and each change in it is a new build. So is what a link in
-  there leads to in cargo's target folder.
+  there leads to in cargo's target folder. If the package's manifest has an `include`, a `.git` in the package counts too.
 - Files outside of these folders that the package includes, and the files, folders and variables that build scripts ask cargo to watch,
   also those of `env!` and `option_env!`. They are read from the notes rustc and cargo leave for each crate. If the path goes through a
   link, where it leads is in the key too. Of a folder that a build script watches, everything in it counts, empty folders too, but for
@@ -151,8 +151,11 @@ Good to know:
   built from source. So name what the script reads, `rerun-if-changed=assets`, not `.` in a package that has the target folder in it. If the
   script names nothing, a package's own `target` does no harm: cargo passes over it. A target
   folder with another name in there does, and one that is a link.
-- One case is not seen: files that git tracks in a package's own `target`, which cargo builds in, if the package's build script reads them
-  and names nothing. Cargo looks at those.
+- It asks git only where cargo does and it matters: the build script names nothing, and the package has cargo's `target` or another
+  package in its folder. If git tracks files in that `target`, or can't answer, the build is not reused. A folder whose `Cargo.toml` git
+  doesn't list is not another package for cargo, so what is in it is in the key.
+- A linker script that `RUSTFLAGS` names by a path from the workspace's folder is not in the key if the tool is run from another one. Cargo
+  doesn't build again for a change in it either.
 - The record has paths and names of variables, and hashes, never values. Keep files that start with a dot off a public web server.
 - `tests/reuse.rs` changes each input of a recorded key and expects a new one, and holds the key against every file a real
   build opens, listed by `strace`. That build has no `--split`, so what the real `rune` opens has not been listed.

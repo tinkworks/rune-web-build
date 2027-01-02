@@ -15,8 +15,8 @@ use serde_json::Value;
 
 use crate::build::name_and_version;
 use crate::key::{
-    ENTRY, FILE, Inputs, Key, LEFT_OUT, LINK, PLACE, TREE, Written, add_file, add_place, add_variable, digest, links_to, real, text,
-    watched,
+    ENTRY, FILE, Inputs, Key, LEFT_OUT, LINK, LeftOut, PLACE, TREE, Written, add_file, add_place, add_variable, digest, links_to, real,
+    text, watched,
 };
 
 /// A line of cargo's output that [`tracked`] needs.
@@ -177,12 +177,7 @@ fn all_unchanged_since(start: SystemTime, inputs: &Inputs, own: &[PathBuf]) -> R
 
 /// What the build that said `messages`, begun at `start`, read beside the inputs in `key`. `left_out` is
 /// [`Key::left_out`] as it is after the build.
-pub(crate) fn tracked(
-    messages: &[Value],
-    key: &Key,
-    left_out: &BTreeMap<PathBuf, BTreeSet<PathBuf>>,
-    start: SystemTime,
-) -> Result<Inputs, String> {
+pub(crate) fn tracked(messages: &[Value], key: &Key, left_out: &BTreeMap<PathBuf, LeftOut>, start: SystemTime) -> Result<Inputs, String> {
     let mut found = Inputs::new();
     let (mut files, mut variables, mut generated) = (BTreeSet::new(), BTreeSet::new(), Vec::new());
     for message in messages {
@@ -210,9 +205,9 @@ pub(crate) fn tracked(
         // Only a package at a path has an entry: the others are pinned.
         if let Some(folders) = left_out.get(package).filter(|_| names_nothing) {
             if key.left_out.get(package) != Some(folders) {
-                return Err(format!("a folder that a build made in {} came or went during the build", package.display()));
+                return Err(format!("a folder that is not read as part of {} came or went during the build", package.display()));
             }
-            let now = watched(folders, &key.written)?;
+            let now = key.looked_at(package, folders)?;
             all_unchanged_since(start, &now, &key.written.own)?;
             found.insert(format!("{LEFT_OUT}{}", text(package)?), digest(&now));
         }

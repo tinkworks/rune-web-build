@@ -92,6 +92,9 @@ if [ "$2" = --finalize-manifest ]; then exit 0; fi
 /bin/mkdir "$4"; /bin/cp "$2" "$4/main.wasm"
 echo '{"build_id":"0","chunks":[],"main":{"file":"main.wasm"},"shared":null}' > "$4/split-manifest.json""#;
 
+/// The real one, and a note that it ran.
+const GIT: &str = r#"echo ran >> "$ROOT/gits"; PATH=/usr/local/bin:/usr/bin:/bin; exec git "$@""#;
+
 impl Fake {
     fn new(name: &str) -> Self {
         let root = scratch(name);
@@ -102,6 +105,7 @@ impl Fake {
         for (program, script) in [("wasm-bindgen", BINDGEN), ("wasm-opt", WASM_OPT), ("rune", RUNE), ("wrapper", "exec \"$@\"")] {
             Self::program(&root, program, script);
         }
+        Self::program(&root, "git", GIT);
         write(&at("says/cargo"), "cargo 1.100.1\nhost: here\n");
         write(&at("says/rustc"), "rustc 1.100.1\nhost: here\n");
         write(&at("says/cc"), "cc 1\n");
@@ -217,6 +221,19 @@ impl Fake {
     /// How often cargo has built.
     fn builds(&self) -> usize {
         fs::read_to_string(self.at("built")).unwrap_or_default().lines().count()
+    }
+
+    /// How often git was asked.
+    fn gits(&self) -> usize {
+        fs::read_to_string(self.at("gits")).unwrap_or_default().lines().count()
+    }
+
+    /// Runs git in the workspace.
+    fn git(&self, args: &[&str]) {
+        let mut cmd = Command::new("git");
+        cmd.args(args).current_dir(self.at("w")).env_clear().env("PATH", "/usr/local/bin:/usr/bin:/bin").env("HOME", self.at("home"));
+        let out = cmd.output().expect("run git");
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
     }
 
     /// Runs a build that has to be one, and returns its key.
@@ -725,6 +742,7 @@ fn what_a_build_made_in_a_package_is_in_the_key_only_if_its_build_script_names_n
     }
     write(&w.join("cache/CACHEDIR.TAG"), "");
     write(&w.join("cache/x.txt"), "1");
+    fake.git(&["init", "-q"]);
     relink(&w.join("quiet/linked"), "../cache");
     fake.builds_anew("the first build");
     fake.reuses("nothing changed");
@@ -740,6 +758,68 @@ fn what_a_build_made_in_a_package_is_in_the_key_only_if_its_build_script_names_n
         append(&w.join(file), "2");
         fake.reuses(file);
     }
+}
+
+/// Cargo passes over a package's own `target`, but for the files there that git tracks.
+#[test]
+fn a_file_that_git_tracks_in_the_target_folder_of_a_package_is_not_passed_over() {
+    let fake = Fake::new("tracked-in-target");
+    let w = fake.at("w");
+    fake.targets("quiet/target");
+    write(&w.join("quiet/target/x.txt"), "1");
+    write(&w.join(".gitignore"), "target\n");
+    fake.git(&["init", "-q"]);
+    fake.git(&["add", "-A"]);
+    fake.builds_anew("nothing tracked there");
+    fake.reuses("nothing tracked there");
+    fake.git(&["add", "-f", "quiet/target/x.txt"]);
+    never_reused(&fake, "a tracked file", "git tracks files in");
+    fake.git(&["rm", "-q", "--cached", "quiet/target/x.txt"]);
+    fake.builds_anew("no longer tracked");
+    fake.reuses("no longer tracked");
+    Fake::program(&fake.root, "git", "echo broken >&2; exit 1");
+    never_reused(&fake, "git fails", "for a build script: broken");
+}
+
+/// For cargo, a folder in a package is one of its own if git lists its manifest.
+#[test]
+fn a_folder_whose_manifest_git_ignores_is_in_the_key_if_the_build_script_names_nothing() {
+    let fake = Fake::new("ignored-manifest");
+    let w = fake.at("w");
+    for package in ["quiet", "dep"] {
+        write(&w.join(package).join("gen/Cargo.toml"), "");
+        write(&w.join(package).join("gen/x.txt"), "1");
+    }
+    fake.git(&["init", "-q"]);
+    fake.builds_anew("a package in a package");
+    append(&w.join("quiet/gen/x.txt"), "2");
+    fake.reuses("a package in a package");
+    write(&w.join(".gitignore"), "**/gen/Cargo.toml\n");
+    fake.builds_anew("git ignores its manifest");
+    fake.reuses("git ignores its manifest");
+    append(&w.join("quiet/gen/x.txt"), "3");
+    fake.builds_anew("a file beside an ignored manifest");
+    append(&w.join("dep/gen/x.txt"), "2");
+    fake.reuses("one in a package whose build script names what it reads");
+    Fake::program(&fake.root, "git", "echo broken >&2; exit 1");
+    never_reused(&fake, "git fails", "for a build script: broken");
+}
+
+/// With an `include`, cargo doesn't ask git and looks at each file that it names.
+#[test]
+fn what_git_keeps_in_a_package_with_an_include_is_in_the_key_if_the_build_script_names_nothing() {
+    let fake = Fake::new("include");
+    let head = fake.at("w/quiet/.git/HEAD");
+    write(&head, "1");
+    fake.builds_anew("the first build");
+    append(&head, "2");
+    fake.reuses("no include");
+    write(&fake.at("w/quiet/Cargo.toml"), "[package]\ninclude = [\"*\"]\n");
+    fake.builds_anew("an include");
+    fake.reuses("an include");
+    append(&head, "3");
+    fake.builds_anew("a file of git's");
+    assert_eq!(fake.gits(), 0, "git has nothing to say here");
 }
 
 #[test]
@@ -804,6 +884,7 @@ fn an_unchanged_build_answers_from_the_earlier_bundle_and_says_so() {
     assert_eq!(sizes(&reused), sizes(&built));
     assert_eq!(fs::metadata(fake.bundle().join("app_bg.wasm")).expect("module").modified().expect("time"), module, "left as it is");
     assert!(!fake.at("w/app/web.partial").exists(), "nothing is left beside the bundle");
+    assert_eq!(fake.gits(), 0, "git is asked only if a build script names nothing and cargo goes by what git says");
     assert!(!fs::read_to_string(fake.bundle().join(RECORD)).expect("record").contains("TOKEN"), "a token's variable is not read");
 
     fake.flags.insert("--out", "web".to_string());
