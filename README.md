@@ -124,13 +124,16 @@ What is in the key:
   inside a package's folder. A package of the workspace that yours doesn't use can change without a new build.
 - If the build script of a package at a path prints neither `rerun-if-changed` nor `rerun-if-env-changed`, cargo looks at the package's
   whole folder. Then the folders with a `CACHEDIR.TAG` and the bundles in there are in the key too, also if git ignores them, but for
-  this build's own. So a second target folder in such a package is hashed, and each change in it is a new build.
+  this build's own. So a second target folder in such a package is hashed, and each change in it is a new build. So is what a link in
+  there leads to in cargo's target folder.
 - Files outside of these folders that the package includes, and the files, folders and variables that build scripts ask cargo to watch,
   also those of `env!` and `option_env!`. They are read from the notes rustc and cargo leave for each crate. If the path goes through a
   link, where it leads is in the key too. Of a folder that a build script watches, everything in it counts, empty folders too, but for
-  cargo's target folders and the bundle that is being built.
+  the bundle that is being built.
 - Cargo's config files, the toolchain files, and the files and programs these name, such as a wrapper or a linker.
 - The versions of cargo and rustc, and the bytes and version of `wasm-bindgen`, `wasm-opt`, `rune` and this tool.
+- The folder the tool is run from: with resolver 1, cargo gives `--features` and `--no-default-features` to the package of that folder,
+  not to the one in `-p`. So the same command from another folder builds.
 - The flags, but for `--out`, `--budget` and `--json`. The budget of this run is checked against the bundle, reused or not.
 - Variables that start with `CARGO`, `__CARGO`, `RUSTC`, `RUSTFLAGS`, `RUSTUP_TOOLCHAIN`, `WASM_BINDGEN_`, `BINARYEN_`, `RUNE_` or
   `SOURCE_DATE_EPOCH`, but for cargo's on output, downloads, registries (their tokens) and the number of jobs.
@@ -144,7 +147,12 @@ Good to know:
   the output of `git`) is not seen, as it isn't by `cargo build`.
 - A build is never reused, and the report says why, if something in the key changed while it ran (also if it was changed back: the
   time of the last write of each file and link tells), if a build script watches a file that
-  isn't there (cargo runs it every time), if cargo left no notes, or if the toolchain was built from source.
+  isn't there or a folder with cargo's target folder in it (cargo runs it every time), if cargo left no notes, or if the toolchain was
+  built from source. So name what the script reads, `rerun-if-changed=assets`, not `.` in a package that has the target folder in it. If the
+  script names nothing, a package's own `target` does no harm: cargo passes over it. A target
+  folder with another name in there does, and one that is a link.
+- One case is not seen: files that git tracks in a package's own `target`, which cargo builds in, if the package's build script reads them
+  and names nothing. Cargo looks at those.
 - The record has paths and names of variables, and hashes, never values. Keep files that start with a dot off a public web server.
 - `tests/reuse.rs` changes each input of a recorded key and expects a new one, and holds the key against every file a real
   build opens, listed by `strace`. That build has no `--split`, so what the real `rune` opens has not been listed.

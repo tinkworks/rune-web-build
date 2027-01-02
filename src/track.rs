@@ -15,7 +15,8 @@ use serde_json::Value;
 
 use crate::build::name_and_version;
 use crate::key::{
-    ENTRY, FILE, Inputs, Key, LEFT_OUT, LINK, PLACE, TREE, add_file, add_place, add_variable, digest, links_to, real, text, watched,
+    ENTRY, FILE, Inputs, Key, LEFT_OUT, LINK, PLACE, TREE, Written, add_file, add_place, add_variable, digest, links_to, real, text,
+    watched,
 };
 
 /// A line of cargo's output that [`tracked`] needs.
@@ -78,9 +79,14 @@ fn notes_in(dir: &Path) -> Vec<PathBuf> {
     entries.filter(|p| p.extension().is_some_and(|e| e == "d")).collect()
 }
 
+/// Whether rustc wrote these notes: it gives each file it read a line of its own too, `file:`. Cargo doesn't.
+fn is_of_rustc(notes: &str) -> bool {
+    notes.lines().any(|l| l.strip_suffix(':').is_some_and(|file| !file.contains(": ")))
+}
+
 /// The dependency files of the crate in `artifact`, and, for a crate whose output cargo copied out of the folder it
 /// was built in, those that have its variables: cargo's own note beside the copy has only files.
-fn notes_of(artifact: &Value) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
+fn notes_of(artifact: &Value, written: &Written) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
     let id = artifact["package_id"].as_str().unwrap_or_default();
     let missing = || format!("cargo left no note of what {id} read");
     let output = artifact["filenames"].as_array().into_iter().flatten().find_map(Value::as_str).map(Path::new);
@@ -94,9 +100,13 @@ fn notes_of(artifact: &Value) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
     // Only libraries have `lib` before the name, and wasm ones don't.
     let names = [dir.join(format!("{stem}.d")), dir.join(format!("{}.d", stem.strip_prefix("lib").unwrap_or(&stem)))];
     let note = names.into_iter().find(|p| p.is_file()).ok_or_else(missing)?;
-    if dir.file_name().is_some_and(|d| d == "out" || d == "deps") {
+    // The folder's name doesn't tell: a profile can have that of any folder of cargo's.
+    if is_of_rustc(&read(&note)?) {
         return Ok((vec![note], Vec::new()));
     }
+    // Where cargo built it. Beside the copy there can be notes of a time when that was the same folder.
+    let [target, build, ..] = written.cargo.as_slice() else { return Err(missing()) };
+    let dir = build.join(dir.strip_prefix(target).map_err(|_| missing())?);
     // Newer cargos build in `build/<package>/<hash>/out`, older ones in `deps`. Notes of earlier builds may be there
     // too: a variable too many does no harm.
     let mut copied = Vec::new();
@@ -136,12 +146,13 @@ fn links_unchanged_since(start: SystemTime, path: &Path, written: &[PathBuf]) ->
     Ok(())
 }
 
-/// An error if a file or a link in `inputs` was written after `start`.
+/// An error if a file or a link in `inputs`, or a link on the way to one, was written after `start`.
 fn unchanged_since(start: SystemTime, inputs: &Inputs, written: &[PathBuf]) -> Result<(), String> {
+    let mut folders = BTreeSet::new();
     for name in inputs.keys() {
         if let Some(file) = name.strip_prefix(FILE).map(Path::new) {
             file_unchanged_since(start, file)?;
-            if file.is_symlink() {
+            if folders.insert(file.parent()) || file.is_symlink() {
                 links_unchanged_since(start, file, written)?;
             }
         } else if let Some(path) = name.strip_prefix(LINK).or_else(|| name.strip_prefix(PLACE)) {
@@ -152,11 +163,11 @@ fn unchanged_since(start: SystemTime, inputs: &Inputs, written: &[PathBuf]) -> R
 }
 
 /// The same for the folders in `inputs` too: something came, went or got another name. A folder that holds one of
-/// `written` can't tell, since the build itself makes and removes those.
-fn all_unchanged_since(start: SystemTime, inputs: &Inputs, written: &[PathBuf]) -> Result<(), String> {
-    unchanged_since(start, inputs, written)?;
+/// `own` can't tell, since the build itself makes and removes those.
+fn all_unchanged_since(start: SystemTime, inputs: &Inputs, own: &[PathBuf]) -> Result<(), String> {
+    unchanged_since(start, inputs, own)?;
     let folders = inputs.keys().filter_map(|name| name.strip_prefix(ENTRY)).map(Path::new);
-    for folder in folders.filter(|folder| !written.iter().any(|w| w.parent() == Some(folder))) {
+    for folder in folders.filter(|folder| !own.iter().any(|w| w.parent() == Some(folder))) {
         if !fs::metadata(folder).and_then(|m| m.modified()).is_ok_and(|changed| is_before(changed, start)) {
             return Err(format!("{} was changed during the build", folder.display()));
         }
@@ -176,7 +187,7 @@ pub(crate) fn tracked(
     let (mut files, mut variables, mut generated) = (BTreeSet::new(), BTreeSet::new(), Vec::new());
     for message in messages {
         if message["reason"] == "compiler-artifact" {
-            let (notes, copied) = notes_of(message)?;
+            let (notes, copied) = notes_of(message, &key.written)?;
             for note in &notes {
                 let note = read(note)?;
                 files.extend(files_in(&note).into_iter().map(|f| key.workspace.join(f)));
@@ -202,7 +213,7 @@ pub(crate) fn tracked(
                 return Err(format!("a folder that a build made in {} came or went during the build", package.display()));
             }
             let now = watched(folders, &key.written)?;
-            all_unchanged_since(start, &now, &key.written)?;
+            all_unchanged_since(start, &now, &key.written.own)?;
             found.insert(format!("{LEFT_OUT}{}", text(package)?), digest(&now));
         }
         generated.push(plain(out));
@@ -233,7 +244,7 @@ pub(crate) fn tracked(
         add_place(&file, &mut found)?;
         if real.is_dir() {
             let now = watched([&real], &key.written)?;
-            all_unchanged_since(start, &now, &key.written)?;
+            all_unchanged_since(start, &now, &key.written.own)?;
             found.insert(format!("{TREE}{}", text(&real)?), digest(&now));
         } else if !key.inputs.contains_key(&format!("{FILE}{}", text(&real)?)) {
             // Only the real path tells: behind a linked folder, `..` in the text can name another file.
@@ -243,9 +254,11 @@ pub(crate) fn tracked(
     found.retain(|name, _| !key.inputs.contains_key(name));
 
     // That the hashes are the same before and after doesn't tell: something can change and be changed back.
-    let mut written = key.written.clone();
-    for folder in &key.written {
-        written.extend(real(folder)?);
+    // A build script can make links in its own folder, and anybody in the rest of cargo's.
+    let mut written = key.written.own.clone();
+    for folder in generated {
+        written.extend(real(&folder)?);
+        written.push(folder);
     }
     for inputs in [&key.inputs, &found] {
         unchanged_since(start, inputs, &written)?;
@@ -263,7 +276,7 @@ mod tests {
 
     use std::time::{Duration, SystemTime};
 
-    use super::{files_in, is_before, plain, said, variables_in};
+    use super::{files_in, is_before, is_of_rustc, plain, said, variables_in};
 
     const NOTES: &str = "/t/app.d: app/src/lib.rs app/src/../../a\\ b.txt\n\n/t/app.wasm: app/src/lib.rs\n\napp/src/lib.rs:\napp/src/../../a\\ b.txt:\n\n# env-dep:SET=a=b\n# env-dep:NOT_SET\n";
 
@@ -271,6 +284,13 @@ mod tests {
     fn reads_the_files_and_variables_of_a_dependency_file() {
         assert_eq!(files_in(NOTES), ["app/src/lib.rs", "app/src/../../a b.txt", "app/src/lib.rs"].map(PathBuf::from));
         assert_eq!(variables_in(NOTES).collect::<Vec<_>>(), ["SET", "NOT_SET"]);
+    }
+
+    #[test]
+    fn tells_notes_of_rustc_from_those_of_cargo() {
+        assert!(is_of_rustc(NOTES));
+        assert!(!is_of_rustc("/t/out/app.wasm: /w/app/src/lib.rs /w/a\\ b.txt\n"));
+        assert!(!is_of_rustc("/t/out/app.wasm: /w/app/src/lib.rs /w/ends-so:\n"));
     }
 
     #[test]

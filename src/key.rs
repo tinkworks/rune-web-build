@@ -9,7 +9,8 @@
 //! - cargo's config files, the toolchain file, and each file that one of them or a variable names;
 //! - what `cargo -vV` and `rustc -vV` say, and for `wasm-bindgen`, `wasm-opt`, `rune` and this tool the program's bytes;
 //! - the flags of this tool that change the bundle, and the variables that cargo, rustc and these programs read;
-//! - the system's release and its C compiler, which links build scripts and macros.
+//! - the system's release and its C compiler, which links build scripts and macros;
+//! - the current folder: with resolver 1, cargo gives the flags on features to the package it is in, not to the one in `-p`.
 //!
 //! What a package reads outside of that is known only once cargo ran: [`crate::track`]. The test
 //! `every_file_a_real_build_opens_is_in_the_key` holds this list against what a real build opens.
@@ -84,8 +85,17 @@ pub(crate) struct Key {
     pub(crate) packages: BTreeMap<String, PathBuf>,
     /// By the folder of each path package that is built: the folders that [`walk`] left out there and cargo doesn't.
     pub(crate) left_out: BTreeMap<PathBuf, BTreeSet<PathBuf>>,
-    /// Cargo's output folders and this build's own.
-    pub(crate) written: Vec<PathBuf>,
+    pub(crate) written: Written,
+}
+
+/// The folders a build writes to.
+#[derive(Default)]
+pub(crate) struct Written {
+    /// Cargo's target folder, and the one for what it needs on the way, which is the same if nobody set it apart. Then the
+    /// real path of each, if there is a link in it.
+    pub(crate) cargo: Vec<PathBuf>,
+    /// This build's own: the bundle's, and the one it works in. Both are gone or new when cargo starts.
+    pub(crate) own: Vec<PathBuf>,
 }
 
 pub(crate) fn sha256(bytes: impl AsRef<[u8]>) -> String {
@@ -131,23 +141,26 @@ pub(crate) enum As {
     /// Without what any build writes (cargo's folders, and bundles of this tool), `.git`, and other packages inside this
     /// one; those the build reaches are added on their own. A file in one of these that rustc read, or that a build
     /// script names, is found by [`crate::track`]. If a build script names nothing, cargo looks at the package's whole
-    /// folder, also at what other builds wrote there: [`walk`] returns those folders, and `track` adds them.
+    /// folder, also at what builds wrote there or where a link leads: [`walk`] returns those folders, and `track` adds
+    /// them.
     Package,
     /// The same, but with the packages in it.
     Bundle,
-    /// A folder that a build script watches. Cargo looks at all of it, so only the folders in `written` are left out, and
-    /// a folder counts even when it is empty.
+    /// A folder that a build script watches. Cargo looks at all of it, so only this build's own folders are left out, and
+    /// a folder counts even when it is empty. Cargo's target folder in it is an error: nobody can tell what in there is
+    /// an input.
     Watched,
 }
 
-/// Adds every file under `dir`, but for the folders in `written` and those that `walked` leaves out.
+/// Adds every file under `dir`, but for this build's own folders and those that `walked` leaves out.
 ///
 /// Cargo follows links to folders, and so does this. What is behind one is named by its real path, so that it doesn't
 /// matter which of several links is met first.
 ///
-/// Returns the folders it left out because another build made them.
-pub(crate) fn walk(dir: &Path, walked: As, written: &[PathBuf], inputs: &mut Inputs) -> Result<BTreeSet<PathBuf>, String> {
-    let mut met = Met::default();
+/// Returns the folders it left out because a build made them.
+pub(crate) fn walk(dir: &Path, walked: As, written: &Written, inputs: &mut Inputs) -> Result<BTreeSet<PathBuf>, String> {
+    // Cargo passes over a folder with this name in a package's. Not over a link, if the package is in git and it isn't ignored.
+    let mut met = Met { target: dir.join("target"), ..Met::default() };
     walk_new(dir, walked, written, &mut met, inputs)?;
     Ok(met.made)
 }
@@ -157,20 +170,31 @@ pub(crate) fn walk(dir: &Path, walked: As, written: &[PathBuf], inputs: &mut Inp
 struct Met {
     /// Those a link led to: links can go round in a circle.
     linked: BTreeSet<PathBuf>,
-    /// Those another build made, which were left out.
+    /// Those a build made, which were left out.
     made: BTreeSet<PathBuf>,
+    /// The package's own target folder, if it has one.
+    target: PathBuf,
 }
 
-fn walk_new(dir: &Path, walked: As, written: &[PathBuf], met: &mut Met, inputs: &mut Inputs) -> Result<(), String> {
+fn walk_new(dir: &Path, walked: As, written: &Written, met: &mut Met, inputs: &mut Inputs) -> Result<(), String> {
+    let is_cargos = |path: &Path| written.cargo.iter().any(|w| w == path);
+    if walked == As::Watched && is_cargos(dir) {
+        return Err(format!("for a build script, cargo looks at all of {}, which each build changes", dir.display()));
+    }
+    let target = met.target.clone();
     // Never an input here, whatever a build script says.
     let is_apart = |path: &Path| {
-        written.iter().any(|w| w == path)
+        written.own.iter().any(|w| w == path)
+            || (walked == As::Package && path == target && is_cargos(path) && !path.is_symlink())
             || (walked != As::Watched && path.file_name().is_some_and(|name| name == ".git"))
             || (walked == As::Package && path.join("Cargo.toml").exists())
     };
-    let is_made = |path: &Path| walked != As::Watched && (path.join("CACHEDIR.TAG").exists() || bundle::is_ours(path));
     // A link can lead right into the middle of a build's output.
-    let is_output = |path: &Path| written.iter().any(|w| path.starts_with(w) && !dir.starts_with(w));
+    let leads_into = |path: &Path, folders: &[PathBuf]| folders.iter().any(|w| path.starts_with(w) && !dir.starts_with(w));
+    let is_made = |path: &Path| {
+        walked != As::Watched
+            && (path.join("CACHEDIR.TAG").exists() || bundle::is_ours(path) || is_cargos(path) || leads_into(path, &written.cargo))
+    };
     for entry in fs::read_dir(dir).map_err(|e| cannot(dir, &e))? {
         let entry = entry.map_err(|e| cannot(dir, &e))?;
         let path = entry.path();
@@ -183,7 +207,8 @@ fn walk_new(dir: &Path, walked: As, written: &[PathBuf], met: &mut Met, inputs: 
             inputs.insert(format!("{LINK}{}", text(&path)?), sha256(ends.concat()));
             if path.is_file() {
                 add_file(&path, inputs)?;
-            } else if let Some(end) = end.filter(|end| end.is_dir() && !is_apart(&path) && !is_apart(end) && !is_output(end)) {
+            } else if let Some(end) = end.filter(|end| end.is_dir() && !is_apart(&path) && !is_apart(end) && !leads_into(end, &written.own))
+            {
                 if is_made(&end) {
                     met.made.insert(end);
                 } else if met.linked.insert(end.clone()) {
@@ -212,7 +237,7 @@ fn walk_new(dir: &Path, walked: As, written: &[PathBuf], met: &mut Met, inputs: 
 }
 
 /// Everything in `folders`, each walked [`As::Watched`], and their own names.
-pub(crate) fn watched<'a>(folders: impl IntoIterator<Item = &'a PathBuf>, written: &[PathBuf]) -> Result<Inputs, String> {
+pub(crate) fn watched<'a>(folders: impl IntoIterator<Item = &'a PathBuf>, written: &Written) -> Result<Inputs, String> {
     let mut inputs = Inputs::new();
     for folder in folders {
         inputs.insert(format!("{ENTRY}{}", text(folder)?), sha256(""));
@@ -398,19 +423,24 @@ impl Key {
             .or_else(|| Some(PathBuf::from(env::var_os("HOME")?).join(".cargo")))
             .ok_or("neither CARGO_HOME nor HOME is set")?;
         inputs.insert("folder of cargo".to_string(), sha256(cargo_home.as_os_str().as_encoded_bytes()));
+        let here = env::current_dir().map_err(|e| format!("cannot find the current folder: {e}"))?;
+        inputs.insert("folder it is run from".to_string(), sha256(here.as_os_str().as_encoded_bytes()));
         add_settings(&cargo_home, &mut inputs)?;
         add_environment(&mut inputs)?;
 
         let metadata = metadata(host, ask.features)?;
         let folder = |key: &str| metadata[key].as_str().map(PathBuf::from).ok_or_else(|| format!("cargo metadata has no {key}"));
         let workspace = folder("workspace_root")?;
-        let mut written = vec![folder("target_directory")?];
-        written.extend(folder("build_directory"));
+        let target = folder("target_directory")?;
+        // Older cargos have only the one.
+        let build = folder("build_directory").unwrap_or_else(|_| target.clone());
         // `OUT_DIR` is under it, and a package can put that into the module.
-        inputs.insert("folder of the build".to_string(), sha256(written[0].as_os_str().as_encoded_bytes()));
-        for own in &ask.own {
-            written.push(place_of(own)?);
+        inputs.insert("folder of the build".to_string(), sha256(build.as_os_str().as_encoded_bytes()));
+        let mut cargo = vec![target, build];
+        for folder in cargo.clone() {
+            cargo.extend(real(&folder)?.filter(|real| *real != folder));
         }
+        let written = Written { cargo, own: ask.own.iter().map(|own| place_of(own)).collect::<Result<_, _>>()? };
         add_file(&workspace.join("Cargo.lock"), &mut inputs)?;
         add_file(&workspace.join("Cargo.toml"), &mut inputs)?;
 

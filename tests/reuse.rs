@@ -69,6 +69,8 @@ struct Fake {
     /// The build's flags, and its variables beside `PATH` and `HOME`.
     flags: BTreeMap<&'static str, String>,
     variables: BTreeMap<String, String>,
+    /// The folder it is run from.
+    here: PathBuf,
 }
 
 const CARGO: &str = r#"case "$1" in
@@ -121,7 +123,8 @@ impl Fake {
         write(&at("w/shared/watched/one.txt"), "1");
         write(&at("home/.cargo/config.toml"), "");
 
-        let mut fake = Self { program: PathBuf::from(BIN), flags: BTreeMap::new(), variables: BTreeMap::new(), root };
+        let here = at("w/app");
+        let mut fake = Self { program: PathBuf::from(BIN), flags: BTreeMap::new(), variables: BTreeMap::new(), here, root };
         for (flag, value) in [("-p", "app"), ("--opt", "z"), ("--name", "app"), ("--chunk-tag", "tag"), ("--split", "")] {
             fake.flags.insert(flag, value.to_string());
         }
@@ -146,9 +149,15 @@ impl Fake {
 
     /// Makes `w/<folder>` cargo's target folder, with a build of `app` in it.
     fn targets(&self, folder: &str) {
+        self.targets_with(folder, folder, "release");
+    }
+
+    /// The same for another profile, with what cargo needs on the way in `w/<build>` (its `build.build-dir`).
+    fn targets_with(&self, folder: &str, build: &str, profile: &str) {
         let w = self.at("w").display().to_string();
-        let target = format!("{w}/{folder}");
-        let release = format!("{target}/wasm32-unknown-unknown/release");
+        let (target, build) = (format!("{w}/{folder}"), format!("{w}/{build}"));
+        let release = format!("{target}/wasm32-unknown-unknown/{profile}");
+        let units = Path::new(&build).join("wasm32-unknown-unknown").join(profile).join("build");
         let id = |p: &str| format!("path+file:///w/{p}#0.1.0");
         let package = |p: &str| json!({ "id": id(p), "source": null, "manifest_path": format!("{w}/{p}/Cargo.toml") });
         let metadata = json!({
@@ -165,21 +174,25 @@ impl Fake {
             ] },
             "workspace_root": w,
             "target_directory": target,
-            "build_directory": target,
+            "build_directory": build,
         });
         write(&self.at("says/metadata"), &metadata.to_string());
 
         write(&Path::new(&release).join("app.wasm"), "\0asm\u{1}\0\0\0");
         write(&Path::new(&release).join("app.d"), &format!("{release}/app.wasm: {w}/app/src/lib.rs {w}/app/../shared/included.txt\n"));
-        write(&Path::new(&release).join("build/app/0/out/app.d"), "app.wasm: app/src/lib.rs\n\n# env-dep:GREETING\n");
-        let script = Path::new(&release).join("build/dep/1");
+        write(&units.join("app/0/out/app.d"), "app.wasm: app/src/lib.rs\n\napp/src/lib.rs:\n\n# env-dep:GREETING\n");
+        // Of a library there is no copy, and only rustc's note.
+        let library = units.join("dep/3/out/libdep-3.rlib");
+        write(&library.with_file_name("dep-3.d"), "libdep-3.rlib: dep/src/lib.rs\n\ndep/src/lib.rs:\n\n# env-dep:DEP_GREETING\n");
+        let script = units.join("dep/1");
         write(&script.join("run/stdout"), "cargo::rerun-if-changed=../shared/watched\ncargo::rerun-if-env-changed=TWEAK\n");
         // This one tells cargo of nothing it reads.
-        let quiet = Path::new(&release).join("build/quiet/2");
+        let quiet = units.join("quiet/2");
         write(&quiet.join("run/stdout"), "cargo::rustc-cfg=quiet\n");
         let messages = [
             json!({ "reason": "build-script-executed", "package_id": id("dep"), "out_dir": script.join("out") }),
             json!({ "reason": "build-script-executed", "package_id": id("quiet"), "out_dir": quiet.join("out") }),
+            json!({ "reason": "compiler-artifact", "package_id": id("dep"), "target": { "kind": ["lib"], "name": "dep" }, "filenames": [library] }),
             json!({ "reason": "compiler-artifact", "package_id": id("app"), "target": { "kind": ["cdylib"], "name": "app" }, "filenames": [format!("{release}/app.wasm")] }),
         ];
         write(&self.at("says/messages"), &messages.map(|message| format!("{message}\n")).concat());
@@ -187,11 +200,11 @@ impl Fake {
 
     fn run(&self, more: &[&str]) -> Output {
         let mut cmd = Command::new(&self.program);
-        cmd.args(["build", "--json", "--out", "web"]).args(more);
+        cmd.args(["build", "--json", "--out"]).arg(self.bundle()).args(more);
         for (flag, value) in &self.flags {
             cmd.arg(flag).args(Some(value).filter(|v| !v.is_empty()));
         }
-        cmd.current_dir(self.at("w/app"))
+        cmd.current_dir(&self.here)
             .env_clear()
             .env("PATH", format!("{}:/usr/bin:/bin", self.at("bin").display()))
             .env("HOME", self.at("home"))
@@ -313,6 +326,11 @@ fn change(fake: &mut Fake, name: &str) -> Box<dyn FnOnce(&mut Fake)> {
             copy(&fake.at("home"), &fake.at("moved"));
             Box::new(|fake| drop(fake.variables.remove("HOME")))
         }
+        ("folder", "it is run from") => {
+            let other = fake.at("w/other");
+            let was = std::mem::replace(&mut fake.here, other);
+            Box::new(|fake| fake.here = was)
+        }
         ("folder", "of the build") => {
             fake.targets("elsewhere");
             Box::new(|fake| fake.targets("target"))
@@ -344,7 +362,15 @@ fn whichever_input_changes_the_key_is_new_and_undone_it_is_the_old_one() {
     ] {
         assert!(names.contains(&format!("file {w}/{file}")), "{file} is not in the key: {names:#?}");
     }
-    for name in ["variable GREETING", "variable TWEAK", "variable RUSTFLAGS", "program rune", "program wasm-opt", "program wasm-bindgen"] {
+    for name in [
+        "variable GREETING",
+        "variable DEP_GREETING",
+        "variable TWEAK",
+        "variable RUSTFLAGS",
+        "program rune",
+        "program wasm-opt",
+        "program wasm-bindgen",
+    ] {
         assert!(names.contains(name), "{name} is not in the key: {names:#?}");
     }
     for name in [
@@ -518,17 +544,143 @@ fn an_empty_folder_in_a_folder_that_a_build_script_watches_is_in_the_key() {
     fake.reuses("one went");
 }
 
-/// What this build and cargo write in a watched folder is no input: else such a build would never be reused.
+/// What this build writes in a watched folder is no input: else such a build would never be reused. It is gone when the
+/// script runs.
 #[test]
-fn the_output_of_the_build_in_a_folder_that_a_build_script_watches_is_not_in_the_key() {
+fn the_bundle_in_a_folder_that_a_build_script_watches_is_not_in_the_key() {
     let fake = Fake::new("watched-output");
-    write(&fake.at("w/target/wasm32-unknown-unknown/release/build/dep/1/run/stdout"), "cargo::rerun-if-changed=..\n");
-    write(&fake.at("says/build"), "echo x >> \"$ROOT/w/target/log\"");
+    write(&fake.at("w/target/wasm32-unknown-unknown/release/build/dep/1/run/stdout"), "cargo::rerun-if-changed=../app\n");
     fake.builds_anew("the first build");
     fake.reuses("nothing changed");
-    append(&fake.at("w/other/src/lib.rs"), "// 2");
+    write(&fake.at("w/app/new.txt"), "");
     fake.builds_anew("a file beside the output");
     fake.reuses("a file beside the output");
+}
+
+/// Somebody else's files can be in cargo's target folder, and cargo looks at them through a link like at any other.
+#[test]
+fn what_is_behind_a_link_into_the_target_folder_is_in_the_key_where_cargo_looks_at_all() {
+    let fake = Fake::new("linked-target");
+    let w = fake.at("w");
+    for name in ["of-quiet", "of-watched", "of-chain", "deeper/of-folder", "of-app"] {
+        write(&w.join("target").join(name).join("x.txt"), "1");
+    }
+    relink(&w.join("quiet/gen"), "../target/of-quiet");
+    relink(&w.join("shared/watched/gen"), "../../target/of-watched");
+    relink(&w.join("quiet/chain"), "../chain");
+    relink(&w.join("chain"), "target/of-chain");
+    // A folder elsewhere that has the link in it.
+    write(&w.join("apart/a.txt"), "1");
+    relink(&w.join("apart/deeper"), "../target/deeper");
+    relink(&w.join("shared/watched/apart"), "../../apart");
+    relink(&w.join("quiet/file.txt"), "../target/file.txt");
+    write(&w.join("target/file.txt"), "1");
+    // Rustc's notes tell what `app` read there.
+    relink(&w.join("app/gen"), "../target/of-app");
+    fake.builds_anew("the first build");
+    fake.reuses("nothing changed");
+    for file in ["of-quiet/x.txt", "of-watched/x.txt", "of-chain/x.txt", "deeper/of-folder/x.txt", "file.txt"] {
+        append(&w.join("target").join(file), "2");
+        fake.builds_anew(file);
+        fake.reuses(file);
+    }
+    append(&w.join("target/of-app/x.txt"), "2");
+    fake.reuses("what nobody reads");
+}
+
+/// Runs a build that has to be one without a key, twice, and the report says `why`.
+fn never_reused(fake: &Fake, what: &str, why: &str) {
+    for _ in 0..2 {
+        let report = report(&fake.run(&[]));
+        assert_eq!((&report["reused"], &report["key"]["digest"]), (&json!(false), &Value::Null), "{what}: {}", report["key"]);
+        assert!(report["key"]["why"].as_str().is_some_and(|w| w.contains(why)), "{what}: {}", report["key"]);
+    }
+}
+
+/// Cargo runs such a build script every time, since each build writes in the target folder. What else is in there, and
+/// was read, nobody can tell from cargo's own.
+#[test]
+fn a_build_script_for_which_cargo_looks_at_the_target_folder_is_never_reused() {
+    let fake = Fake::new("target-looked-at");
+    let w = fake.at("w");
+    let stdout = w.join("target/wasm32-unknown-unknown/release/build/dep/1/run/stdout");
+    let why = "target, which each build changes";
+    for watched in ["..", "../target", "../shared/around"] {
+        relink(&w.join("shared/around"), "../target");
+        write(&stdout, &format!("cargo::rerun-if-changed={watched}\n"));
+        never_reused(&fake, watched, why);
+    }
+    fake.targets("target");
+    relink(&w.join("quiet/gen"), "../target");
+    never_reused(&fake, "a link in a package", why);
+    fs::remove_file(w.join("quiet/gen")).expect("remove link");
+
+    // Cargo passes over a package's own `target`, and over no other name.
+    fake.targets("quiet/made");
+    never_reused(&fake, "a target folder in a package", "quiet/made, which each build changes");
+    fs::remove_dir_all(w.join("quiet/made")).expect("remove folder");
+    fake.targets("quiet/target");
+    fake.builds_anew("the target folder of a package");
+    fake.reuses("the target folder of a package");
+    // If git doesn't ignore it, cargo follows a link there.
+    fs::rename(w.join("quiet/target"), w.join("moved")).expect("move");
+    relink(&w.join("quiet/target"), "../moved");
+    never_reused(&fake, "a target folder that is a link", "moved, which each build changes");
+}
+
+/// A link to what the build itself writes: the key has it before and after.
+#[test]
+fn a_link_to_a_folder_that_the_build_changes_is_not_reused() {
+    let fake = Fake::new("linked-target-changes");
+    relink(&fake.at("w/quiet/gen"), "../target/wasm32-unknown-unknown");
+    write(&fake.at("says/build"), "echo x >> \"$ROOT/w/target/wasm32-unknown-unknown/release/log\"");
+    never_reused(&fake, "a link to cargo's output", "was written during the build");
+}
+
+/// With resolver 1, `--no-default-features` is for the package of the current folder, whatever `-p` says.
+#[test]
+fn another_folder_to_run_from_gives_a_new_key() {
+    let mut fake = Fake::new("run-from");
+    fake.flags.insert("--no-default-features", String::new());
+    let first = fake.builds_anew("in app");
+    fake.here = fake.at("w/other");
+    assert_ne!(fake.builds_anew("in other"), first);
+    fake.reuses("in other");
+    fake.here = fake.at("w/app");
+    assert_eq!(fake.builds_anew("in app again"), first);
+}
+
+/// Cargo allows these names for a profile, and it has folders with the same ones.
+#[test]
+fn the_variables_of_the_app_are_in_the_key_whatever_the_profile_is_called() {
+    for profile in ["out", "deps", "examples", "incremental", "wasm32-unknown-unknown"] {
+        let mut fake = Fake::new(&format!("profile-{profile}"));
+        fake.flags.insert("--profile", profile.to_string());
+        // The second has what cargo needs on the way in a folder of its own.
+        for build in ["target", "apart"] {
+            fake.targets_with("target", build, profile);
+            fake.variables.remove("GREETING");
+            fake.builds_anew("the first build");
+            fake.reuses("nothing changed");
+            fake.variables.insert("GREETING".to_string(), "changed".to_string());
+            fake.builds_anew(profile);
+            fake.reuses(profile);
+        }
+    }
+}
+
+/// Notes of earlier builds stay in the target folder when cargo gets another one for what it needs on the way.
+#[test]
+fn the_notes_are_read_where_cargo_builds_and_not_where_it_did() {
+    let mut fake = Fake::new("build-dir");
+    fake.builds_anew("one folder");
+    fake.targets_with("target", "apart", "release");
+    let note = fake.at("w/apart/wasm32-unknown-unknown/release/build/app/0/out/app.d");
+    write(&note, "app.wasm: app/src/lib.rs\n\napp/src/lib.rs:\n\n# env-dep:FAREWELL\n");
+    fake.builds_anew("two folders");
+    fake.reuses("two folders");
+    fake.variables.insert("FAREWELL".to_string(), "changed".to_string());
+    fake.builds_anew("a new variable");
 }
 
 /// The build script may have listed the folder before the change, and the key would have what came after it.
@@ -737,8 +889,18 @@ fn what_changes_during_the_build_and_is_changed_back_is_not_reused() {
     write(&shared.join("v2/text.txt"), "2");
     relink(&shared.join("now"), "v1");
     let release = fake.at("w/target/wasm32-unknown-unknown/release");
-    let note = format!("{}: app/src/lib.rs app/src/../../shared/now/text.txt\n", release.join("app.wasm").display());
+    let note = format!(
+        "{}: app/src/lib.rs app/src/../../shared/now/text.txt app/src/../../target/assets/now/a.txt\n",
+        release.join("app.wasm").display()
+    );
     write(&release.join("app.d"), &note);
+    // A package of the workspace that is a link, and a link in the target folder that no build made.
+    fs::rename(fake.at("w/quiet"), fake.at("w/quiet1")).expect("move");
+    copy(&fake.at("w/quiet1"), &fake.at("w/quiet2"));
+    relink(&fake.at("w/quiet"), "quiet1");
+    write(&fake.at("w/target/assets/v1/a.txt"), "1");
+    write(&fake.at("w/target/assets/v2/a.txt"), "2");
+    relink(&fake.at("w/target/assets/now"), "v1");
     fake.builds_anew("the first build");
     fake.reuses("nothing changed");
 
@@ -751,6 +913,8 @@ fn what_changes_during_the_build_and_is_changed_back_is_not_reused() {
         ("a program", edit("bin/wasm-bindgen"), "wasm-bindgen was written during the build"),
         ("a link in a package", lead("w/app/src/linked.rs", "../Cargo.toml", "lib.rs"), "linked.rs was made during the build"),
         ("a link on the way to a file", lead("w/shared/now", "v2", "v1"), "shared/now was made during the build"),
+        ("a package's folder", lead("w/quiet", "quiet2", "quiet1"), "w/quiet was made during the build"),
+        ("a link in the target folder", lead("w/target/assets/now", "v2", "v1"), "assets/now was made during the build"),
     ] {
         write(&fake.at("says/build"), &meanwhile);
         // The first of these runs has a new source; in the others nothing but the record is missing.
