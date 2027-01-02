@@ -853,6 +853,29 @@ fn a_manifest_that_a_package_inherits_from_is_in_the_key() {
     fake.reuses("a workspace above");
 }
 
+/// Both have a source in cargo's metadata, but only what is in cargo's home is as the lockfile pins it.
+#[test]
+fn the_manifest_of_a_vendored_package_is_in_the_key_and_that_of_a_fetched_one_is_not() {
+    let fake = Fake::new("vendored");
+    let (vendored, fetched) = (fake.at("w/vendor/one/Cargo.toml"), fake.at("home/.cargo/registry/src/index/two-1.0.0/Cargo.toml"));
+    let mut metadata: Value = serde_json::from_slice(&fs::read(fake.at("says/metadata")).expect("metadata")).expect("JSON");
+    for (name, manifest) in [("one", &vendored), ("two", &fetched)] {
+        write(manifest, "[package]\n");
+        let source = "registry+https://github.com/rust-lang/crates.io-index";
+        let package = json!({ "id": format!("{source}#{name}@1.0.0"), "source": source, "manifest_path": manifest });
+        metadata["packages"].as_array_mut().expect("packages").push(package);
+    }
+    write(&fake.at("says/metadata"), &metadata.to_string());
+
+    fake.builds_anew("the first build");
+    fake.reuses("nothing changed");
+    append(&vendored, "[features]\ndefault = [\"loud\"]\nloud = []\n");
+    fake.builds_anew("the manifest of a vendored package");
+    fake.reuses("the manifest of a vendored package");
+    let key = inputs(&fake.bundle());
+    assert!(!key.contains(&format!("file {}", fetched.display())), "{key:#?}");
+}
+
 /// Runs the real cargo in `dir`, without a network, and returns what it says.
 fn real_cargo(fake: &Fake, dir: &Path, args: &[&str]) -> Vec<u8> {
     let mut cmd = Command::new(env!("CARGO"));

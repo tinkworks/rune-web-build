@@ -4,9 +4,9 @@
 //! It is read before cargo starts and holds:
 //!
 //! - every file in the folder of each path package that the package reaches ([`walk`] says which folders inside are
-//!   left out), and `Cargo.lock`, which pins every package that is not at a path by checksum or commit;
-//! - the manifest of every path package that cargo knows here, also of those that only tests or other systems need, and
-//!   the manifests they can inherit from: with resolver 1, they choose features of packages that are built;
+//!   left out), and `Cargo.lock`, which pins every package that cargo fetched by checksum or commit;
+//! - the manifest of every package at a path or vendored that cargo knows here, also of those that only tests or other
+//!   systems need, and the manifests they can inherit from: with resolver 1, they choose features of packages that are built;
 //! - cargo's config files, the toolchain file, and each file that one of them or a variable names;
 //! - what `cargo -vV` and `rustc -vV` say, and for `wasm-bindgen`, `wasm-opt`, `rune` and this tool the program's bytes;
 //! - the flags of this tool that change the bundle, and the variables that cargo, rustc and these programs read;
@@ -483,20 +483,25 @@ impl Key {
         };
         let reached = reach(&metadata, root);
         let (mut packages, mut left_out) = (BTreeMap::new(), BTreeMap::new());
+        // What cargo fetched itself is as `Cargo.lock` pins it. A package from a folder (`cargo vendor`) has a source too,
+        // but files edited there don't change the lockfile.
+        let fetched: Vec<PathBuf> =
+            ["registry", "git"].iter().filter_map(|dir| real(&cargo_home.join(dir)).transpose()).collect::<Result<_, _>>()?;
         for package in all {
             let (Some(id), Some(manifest)) = (package["id"].as_str(), package["manifest_path"].as_str()) else {
                 return Err("cargo metadata has a package without an id or a manifest".to_string());
             };
             let manifest = Path::new(manifest);
             let dir = manifest.parent().unwrap_or(manifest);
-            if package["source"].is_null() {
+            let is_path = package["source"].is_null();
+            if is_path || !real(manifest)?.is_some_and(|manifest| fetched.iter().any(|dir| manifest.starts_with(dir))) {
                 // Whatever is built: with resolver 1, the features that a dependency of tests or for another system asks for
                 // are on in the build too.
                 add_file(manifest, &mut inputs)?;
                 add_workspace(manifest, &mut inputs)?;
-                if reached.contains(id) {
-                    left_out.insert(dir.to_path_buf(), walk(dir, As::Package, &written, &mut inputs)?);
-                }
+            }
+            if is_path && reached.contains(id) {
+                left_out.insert(dir.to_path_buf(), walk(dir, As::Package, &written, &mut inputs)?);
             }
             packages.insert(id.to_string(), dir.to_path_buf());
         }

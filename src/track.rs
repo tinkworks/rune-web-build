@@ -202,7 +202,7 @@ pub(crate) fn tracked(messages: &[Value], key: &Key, left_out: &BTreeMap<PathBuf
         let mut names_nothing = true;
         files.extend(said(&output, "rerun-if-changed").inspect(|_| names_nothing = false).map(|f| package.join(f)));
         variables.extend(said(&output, "rerun-if-env-changed").inspect(|_| names_nothing = false).map(str::to_string));
-        // Only a package at a path has an entry: the others are pinned.
+        // Only a package at a path has an entry: for the others cargo doesn't look at the folder.
         if let Some(folders) = left_out.get(package).filter(|_| names_nothing) {
             if key.left_out.get(package) != Some(folders) {
                 return Err(format!("a folder that is not read as part of {} came or went during the build", package.display()));

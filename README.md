@@ -119,11 +119,11 @@ times per file). Otherwise it builds, and the report names what changed. To buil
 What is in the key:
 
 - Every file in the folder of the package and of each package at a path that it is built from with these `--features`, also behind a
-  link to a folder, and `Cargo.lock`, which pins the packages that are not at a path. Not in it are `.git`, folders with a
-  `CACHEDIR.TAG` (cargo's target folders have one), bundles of this tool, and other packages inside a package's folder. A dependency
+  link to a folder, and `Cargo.lock`, which pins the packages that cargo fetched into its home. It doesn't pin files edited in a folder
+  of vendored packages (`cargo vendor`). Not in the key are `.git`, folders with a `CACHEDIR.TAG` (cargo's target folders have one), bundles of this tool, and other packages inside a package's folder. A dependency
   for another system (`[target.'cfg(windows)'.dependencies]`) counts as one that is built.
-- The `Cargo.toml` of every package at a path that `cargo metadata` lists, and those it can inherit from: also of packages that only
-  tests need, that other members of the workspace use, or that are outside the workspace. With resolver 1, the features they ask for
+- The `Cargo.toml` of every package that `cargo metadata` lists outside of cargo's `registry` and `git` folders (so at a path or
+  vendored), and those it can inherit from: also of packages that only tests need, that other members of the workspace use, or that are outside the workspace. With resolver 1, the features they ask for
   can be on in your build. Of a package that yours doesn't use, or only in tests, the other files can change without a new build.
 - If the build script of a package at a path prints neither `rerun-if-changed` nor `rerun-if-env-changed`, cargo looks at the package's
   whole folder. Then the folders with a `CACHEDIR.TAG` and the bundles in there are in the key too, also if git ignores them, but for
@@ -150,6 +150,8 @@ Good to know:
   them, no build is reused, and the report says so: run `cargo fetch --locked` without `--target` before.
 - It sees what cargo sees. A build script or macro that reads something outside its package and doesn't tell cargo (the time, the network,
   the output of `git`) is not seen, as it isn't by `cargo build`.
+- If a source is replaced by a file with an older modification time, or edited in a vendored package, cargo keeps its old build, and the
+  bundle made of that is recorded under the new key. So after `touch` or `cargo clean` delete the bundle too.
 - A build is never reused, and the report says why, if something in the key changed while it ran (also if it was changed back: the
   time of the last write of each file and link tells), if a build script watches a file that
   isn't there or a folder with cargo's target folder in it (cargo runs it every time), if cargo left no notes, or if the toolchain was
