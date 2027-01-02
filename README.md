@@ -119,9 +119,12 @@ times per file). Otherwise it builds, and the report names what changed. To buil
 What is in the key:
 
 - Every file in the folder of the package and of each package at a path that it is built from with these `--features`, also behind a
-  link to a folder; the manifests of the workspace, and of another one that such a package belongs to; `Cargo.lock`, which pins the
-  rest. Not in it are `.git`, folders with a `CACHEDIR.TAG` (cargo's target folders have one), bundles of this tool, and other packages
-  inside a package's folder. A package of the workspace that yours doesn't use can change without a new build.
+  link to a folder, and `Cargo.lock`, which pins the packages that are not at a path. Not in it are `.git`, folders with a
+  `CACHEDIR.TAG` (cargo's target folders have one), bundles of this tool, and other packages inside a package's folder. A dependency
+  for another system (`[target.'cfg(windows)'.dependencies]`) counts as one that is built.
+- The `Cargo.toml` of every package at a path that `cargo metadata` lists, and those it can inherit from: also of packages that only
+  tests need, that other members of the workspace use, or that are outside the workspace. With resolver 1, the features they ask for
+  can be on in your build. Of a package that yours doesn't use, or only in tests, the other files can change without a new build.
 - If the build script of a package at a path prints neither `rerun-if-changed` nor `rerun-if-env-changed`, cargo looks at the package's
   whole folder. Then the folders with a `CACHEDIR.TAG` and the bundles in there are in the key too, also if git ignores them, but for
   this build's own. So a second target folder in such a package is hashed, and each change in it is a new build. So is what a link in
@@ -143,6 +146,8 @@ Good to know:
 
 - The key has the paths of the workspace, cargo's home and the target folder, since they can end up in the module. A bundle copied to
   another path is built again.
+- `cargo metadata` needs the crates for every system, also those only Windows needs, and downloads what is missing. Offline without
+  them, no build is reused, and the report says so: run `cargo fetch --locked` without `--target` before.
 - It sees what cargo sees. A build script or macro that reads something outside its package and doesn't tell cargo (the time, the network,
   the output of `git`) is not seen, as it isn't by `cargo build`.
 - A build is never reused, and the report says why, if something in the key changed while it ran (also if it was changed back: the

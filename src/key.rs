@@ -4,8 +4,9 @@
 //! It is read before cargo starts and holds:
 //!
 //! - every file in the folder of each path package that the package reaches ([`walk`] says which folders inside are
-//!   left out), the manifests of the workspace and of others such a package belongs to, and `Cargo.lock`, which pins
-//!   every other package by checksum or commit;
+//!   left out), and `Cargo.lock`, which pins every package that is not at a path by checksum or commit;
+//! - the manifest of every path package that cargo knows here, also of those that only tests or other systems need, and
+//!   the manifests they can inherit from: with resolver 1, they choose features of packages that are built;
 //! - cargo's config files, the toolchain file, and each file that one of them or a variable names;
 //! - what `cargo -vV` and `rustc -vV` say, and for `wasm-bindgen`, `wasm-opt`, `rune` and this tool the program's bytes;
 //! - the flags of this tool that change the bundle, and the variables that cargo, rustc and these programs read;
@@ -30,7 +31,7 @@ use std::process::{Command, Stdio};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::build::{TARGET, is_package};
+use crate::build::is_package;
 use crate::bundle;
 use crate::split::hex;
 
@@ -154,7 +155,7 @@ pub(crate) enum As {
     /// folder, also at what builds wrote there or where a link leads: [`walk`] returns what it left out, and `track` adds
     /// what cargo looks at ([`Key::looked_at`]).
     Package,
-    /// The same, but with the packages in it.
+    /// Every file: in a finished bundle there is nothing that the build didn't put there.
     Bundle,
     /// A folder that a build script watches. Cargo looks at all of it, so only this build's own folders are left out, and
     /// a folder counts even when it is empty. Cargo's target folder in it is an error: nobody can tell what in there is
@@ -195,14 +196,12 @@ fn walk_new(dir: &Path, walked: As, written: &Written, met: &mut Met, inputs: &m
     let is_own = |path: &Path| {
         written.own.iter().any(|w| w == path) || (walked == As::Package && path == target && is_cargos(path) && !path.is_symlink())
     };
-    let is_passed_over = |path: &Path| {
-        (walked != As::Watched && path.file_name().is_some_and(|name| name == ".git"))
-            || (walked == As::Package && path.join("Cargo.toml").exists())
-    };
+    let is_passed_over =
+        |path: &Path| walked == As::Package && (path.file_name().is_some_and(|name| name == ".git") || path.join("Cargo.toml").exists());
     // A link can lead right into the middle of a build's output.
     let leads_into = |path: &Path, folders: &[PathBuf]| folders.iter().any(|w| path.starts_with(w) && !dir.starts_with(w));
     let is_made = |path: &Path| {
-        walked != As::Watched
+        walked == As::Package
             && (path.join("CACHEDIR.TAG").exists() || bundle::is_ours(path) || is_cargos(path) || leads_into(path, &written.cargo))
     };
     for entry in fs::read_dir(dir).map_err(|e| cannot(dir, &e))? {
@@ -409,12 +408,12 @@ fn reach<'a>(metadata: &'a Value, root: &'a str) -> BTreeSet<&'a str> {
     found
 }
 
-/// What cargo knows of the workspace: for the browser and for `host`, where build scripts and macros run. Without the
-/// build's `features` the packages that only they bring in would be missing. The default ones are always on here: a
-/// package too many does no harm.
-fn metadata(host: &str, features: Option<&str>) -> Result<Value, String> {
+/// What cargo knows of the workspace, for every system: with resolver 1, a dependency for another one chooses features
+/// too. Without the build's `features` the packages that only they bring in would be missing. The default ones are
+/// always on here: a package too many does no harm.
+fn metadata(features: Option<&str>) -> Result<Value, String> {
     let out = Command::new("cargo")
-        .args(["metadata", "--locked", "--format-version", "1", "--filter-platform", TARGET, "--filter-platform", host])
+        .args(["metadata", "--locked", "--format-version", "1"])
         .args(features.into_iter().flat_map(|features| ["--features", features]))
         .stdin(Stdio::null())
         .stderr(Stdio::inherit())
@@ -444,7 +443,6 @@ impl Key {
             programs.push(path);
         }
         let rustc = version(&env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))?;
-        let host = rustc.lines().find_map(|l| l.strip_prefix("host: ")).ok_or("rustc -vV names no host")?;
         inputs.insert("program cargo".to_string(), sha256(version(OsStr::new("cargo"))?));
         inputs.insert("program rustc".to_string(), sha256(&rustc));
         let compiler = Command::new("cc").arg("--version").stdin(Stdio::null()).output().map_or_default(|o| o.stdout);
@@ -462,7 +460,7 @@ impl Key {
         add_settings(&cargo_home, &mut inputs)?;
         add_environment(&mut inputs)?;
 
-        let metadata = metadata(host, ask.features)?;
+        let metadata = metadata(ask.features)?;
         let folder = |key: &str| metadata[key].as_str().map(PathBuf::from).ok_or_else(|| format!("cargo metadata has no {key}"));
         let workspace = folder("workspace_root")?;
         let target = folder("target_directory")?;
@@ -484,7 +482,6 @@ impl Key {
             return Err(format!("cargo metadata has {} packages that are {}", asked.len(), ask.package));
         };
         let reached = reach(&metadata, root);
-        let members: BTreeSet<&str> = metadata["workspace_members"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
         let (mut packages, mut left_out) = (BTreeMap::new(), BTreeMap::new());
         for package in all {
             let (Some(id), Some(manifest)) = (package["id"].as_str(), package["manifest_path"].as_str()) else {
@@ -492,13 +489,14 @@ impl Key {
             };
             let manifest = Path::new(manifest);
             let dir = manifest.parent().unwrap_or(manifest);
-            // Cargo reads the manifest of every member, whatever it builds.
-            if members.contains(id) {
+            if package["source"].is_null() {
+                // Whatever is built: with resolver 1, the features that a dependency of tests or for another system asks for
+                // are on in the build too.
                 add_file(manifest, &mut inputs)?;
-            }
-            if package["source"].is_null() && reached.contains(id) {
-                left_out.insert(dir.to_path_buf(), walk(dir, As::Package, &written, &mut inputs)?);
                 add_workspace(manifest, &mut inputs)?;
+                if reached.contains(id) {
+                    left_out.insert(dir.to_path_buf(), walk(dir, As::Package, &written, &mut inputs)?);
+                }
             }
             packages.insert(id.to_string(), dir.to_path_buf());
         }

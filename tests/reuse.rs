@@ -853,6 +853,85 @@ fn a_manifest_that_a_package_inherits_from_is_in_the_key() {
     fake.reuses("a workspace above");
 }
 
+/// Runs the real cargo in `dir`, without a network, and returns what it says.
+fn real_cargo(fake: &Fake, dir: &Path, args: &[&str]) -> Vec<u8> {
+    let mut cmd = Command::new(env!("CARGO"));
+    cmd.args(args).arg("--offline").current_dir(dir).env("CARGO_HOME", fake.at("home/.cargo")).env("RUSTC_WRAPPER", "");
+    let out = cmd.output().expect("run cargo");
+    assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    out.stdout
+}
+
+/// With resolver 1, cargo builds `shared` with the feature `loud` that `extra` asks for, though `app` is built without
+/// `extra`. `app` reaches that by `section`, which goes into its manifest. Cargo's metadata is the real one here, so
+/// that what the tool asks it for counts.
+fn features_of_what_is_not_built(name: &str, section: &str) {
+    let mut fake = Fake::new(name);
+    for flag in ["--split", "--chunk-tag"] {
+        fake.flags.remove(flag);
+    }
+    let w = fake.at("w");
+    let package = |dir: &str, name: &str, more: &str| {
+        write(&fake.at(dir).join("Cargo.toml"), &format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2018\"\n{more}"));
+        write(&fake.at(dir).join("src/lib.rs"), "");
+    };
+    let root = "[workspace]\nresolver = \"1\"\nmembers = [\"app\", \"dep\", \"quiet\"]\nexclude = [\"shared\", \"wb\", \"other\"]\n\
+                [workspace.dependencies]\nextra = { path = \"../extra\" }\n";
+    write(&w.join("Cargo.toml"), root);
+    let built = "dep = { path = \"../dep\" }\nquiet = { path = \"../quiet\" }\nshared = { path = \"../shared\" }\nwasm-bindgen = { path = \"../wb\" }\n";
+    package("w/app", "app", &format!("[dependencies]\n{built}{section}"));
+    package("w/dep", "dep", "");
+    package("w/quiet", "quiet", "");
+    package("w/shared", "shared", "[features]\nloud = []\n");
+    write(&w.join("wb/src/lib.rs"), "");
+    write(&w.join("wb/Cargo.toml"), "[package]\nname = \"wasm-bindgen\"\nversion = \"0.2.129\"\nedition = \"2018\"\n");
+    package("mid", "mid", "[dependencies]\nextra = { path = \"../extra\" }\n");
+    let extra = |features: &str| {
+        package("extra", "extra", &format!("[dependencies]\nshared = {{ path = \"../w/shared\"{features} }}\n"));
+    };
+    extra(", features = [\"loud\"]");
+    fs::remove_file(w.join("Cargo.lock")).expect("remove the fake's");
+    real_cargo(&fake, &w, &["generate-lockfile"]);
+    let lock = fs::read(w.join("Cargo.lock")).expect("lock");
+
+    let rustc = Command::new("rustc").arg("-vV").output().expect("run rustc").stdout;
+    fs::write(fake.at("says/rustc"), rustc).expect("write");
+    let sysroot = Command::new("rustc").args(["--print", "sysroot"]).output().expect("run rustc").stdout;
+    let rustc = Path::new(String::from_utf8(sysroot).expect("UTF-8").trim()).join("bin/rustc");
+    let real = format!("metadata) RUSTC='{}' exec '{}' \"$@\" --offline ;;", rustc.display(), env!("CARGO"));
+    Fake::program(&fake.root, "cargo", &CARGO.replace("metadata) cat \"$ROOT/says/metadata\" ;;", &real));
+    // The ids as the real one writes them.
+    let messages = fs::read_to_string(fake.at("says/messages")).expect("messages");
+    write(&fake.at("says/messages"), &messages.replace("path+file:///w/", &format!("path+file://{}/", w.display())));
+
+    fake.builds_anew("the first build");
+    fake.reuses("nothing changed");
+    extra("");
+    real_cargo(&fake, &w, &["metadata", "--locked", "--format-version", "1"]);
+    assert_eq!(fs::read(w.join("Cargo.lock")).expect("lock"), lock, "the lockfile doesn't tell");
+    fake.builds_anew("a feature that a package which is not built asks for");
+    fake.reuses("a feature that a package which is not built asks for");
+    let key = inputs(&fake.bundle());
+    for manifest in ["w/app", "w/shared", "extra"] {
+        assert!(key.contains(&format!("file {}", fake.at(manifest).join("Cargo.toml").display())), "{manifest}: {key:#?}");
+    }
+}
+
+#[test]
+fn features_that_a_dependency_of_tests_asks_for_are_in_the_key() {
+    features_of_what_is_not_built("features-dev", "[dev-dependencies]\nextra.workspace = true\n");
+}
+
+#[test]
+fn features_that_a_dependency_for_another_system_asks_for_are_in_the_key() {
+    features_of_what_is_not_built("features-windows", "[target.'cfg(windows)'.dependencies]\nextra.workspace = true\n");
+}
+
+#[test]
+fn features_that_a_dependency_of_a_dependency_of_tests_asks_for_are_in_the_key() {
+    features_of_what_is_not_built("features-hop", "[dev-dependencies]\nmid = { path = \"../../mid\" }\n");
+}
+
 #[test]
 fn an_unchanged_build_answers_from_the_earlier_bundle_and_says_so() {
     let mut fake = Fake::new("unchanged");
@@ -907,10 +986,16 @@ fn a_bundle_that_is_not_as_it_was_built_is_not_the_answer() {
     let fake = Fake::new("tampered");
     fake.builds_anew("the first build");
     let web = fake.bundle();
-    let hurt: [(&str, &dyn Fn()); 5] = [
+    let hurt: [(&str, &dyn Fn()); 8] = [
         ("a changed file", &|| append(&web.join("app_bg.wasm"), "x")),
         ("a missing copy", &|| fs::remove_file(web.join("app.js.br")).expect("remove")),
         ("a file too many", &|| write(&web.join("mine.js"), "")),
+        ("a folder that says it is a cache", &|| {
+            write(&web.join("x/CACHEDIR.TAG"), "");
+            write(&web.join("x/y.js"), "");
+        }),
+        ("a folder of git's", &|| write(&web.join(".git/HEAD"), "")),
+        ("another bundle in it", &|| write(&web.join("inner/.rune-web-build"), "rune-web-build 0.1.0\n")),
         ("a broken record", &|| write(&web.join(RECORD), "{")),
         ("no record", &|| fs::remove_file(web.join(RECORD)).expect("remove")),
     ];
