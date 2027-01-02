@@ -7,7 +7,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use crate::budget::Within;
-use crate::compress::Sized;
+use crate::reuse::Made;
 use crate::tools;
 
 pub(crate) struct Step {
@@ -17,16 +17,25 @@ pub(crate) struct Step {
     pub(crate) note: String,
 }
 
+/// The key of the build, and what came of it.
+pub(crate) struct KeyNote {
+    /// `None` when there is none, so that the next build can't answer from this one.
+    pub(crate) digest: Option<String>,
+    /// The time to find it, and for a reused bundle to check that too.
+    pub(crate) time: Duration,
+    /// Why this was built and not reused; when there is no digest, why the next one can't be.
+    pub(crate) why: Option<String>,
+}
+
 pub(crate) struct Report {
     pub(crate) package: String,
     pub(crate) profile: String,
     pub(crate) out: PathBuf,
-    pub(crate) bindgen_version: String,
+    /// The earlier bundle is the answer: no step ran.
+    pub(crate) reused: bool,
+    pub(crate) key: KeyNote,
     pub(crate) steps: Vec<Step>,
-    /// The module's bytes as wasm-bindgen wrote it, and after wasm-opt (equal when it didn't run).
-    pub(crate) module_before_opt: u64,
-    pub(crate) module_after_opt: u64,
-    pub(crate) files: Vec<Sized>,
+    pub(crate) made: Made,
     /// `None` when no budget was asked for.
     pub(crate) budget: Option<Within>,
 }
@@ -108,10 +117,25 @@ impl Booted {
 impl Report {
     pub(crate) fn text(&self) -> String {
         let mut s = String::new();
-        let _ = writeln!(s, "built {} ({}) into {}", self.package, self.profile, self.out.display());
-        s.push_str(&steps_text(&self.steps));
+        let (package, profile, out) = (&self.package, &self.profile, self.out.display());
+        let took = secs(self.key.time);
+        let _ = if self.reused {
+            writeln!(s, "reused the earlier bundle of {package} ({profile}) in {out}: nothing the build reads has changed")
+        } else {
+            writeln!(s, "built {package} ({profile}) into {out}")
+        };
+        let _ = match (&self.key.digest, &self.key.why) {
+            (Some(digest), Some(why)) => writeln!(s, "key: {digest} ({took}); {why}"),
+            (Some(digest), None) => writeln!(s, "key: {digest} ({took})"),
+            (None, why) => {
+                writeln!(s, "key: none, so the next build can't reuse this one: {}", why.as_deref().unwrap_or("no reason known"))
+            }
+        };
+        if !self.reused {
+            s.push_str(&steps_text(&self.steps));
+        }
         let _ = writeln!(s, "\nfile                              raw B          gzip B        brotli B");
-        for f in &self.files {
+        for f in &self.made.files {
             let _ = writeln!(
                 s,
                 "{:<30} {:>12} {:>15} {:>15}",
@@ -132,7 +156,9 @@ impl Report {
     }
 
     pub(crate) fn json(&self) -> Value {
+        let time = |t: Duration| (!self.reused).then_some(t.as_secs_f64());
         let files: Vec<Value> = self
+            .made
             .files
             .iter()
             .map(|f| {
@@ -141,8 +167,8 @@ impl Report {
                     "raw_bytes": f.raw,
                     "gzip_bytes": f.gzip,
                     "brotli_bytes": f.brotli,
-                    "gzip_seconds": f.gzip_time.as_secs_f64(),
-                    "brotli_seconds": f.brotli_time.as_secs_f64(),
+                    "gzip_seconds": time(f.gzip_time),
+                    "brotli_seconds": time(f.brotli_time),
                 })
             })
             .collect();
@@ -157,9 +183,11 @@ impl Report {
             "package": self.package,
             "profile": self.profile,
             "out": self.out.display().to_string(),
-            "wasm_bindgen": self.bindgen_version,
-            "module_bytes_before_wasm_opt": self.module_before_opt,
-            "module_bytes_after_wasm_opt": self.module_after_opt,
+            "reused": self.reused,
+            "key": { "digest": self.key.digest, "seconds": self.key.time.as_secs_f64(), "why": self.key.why },
+            "wasm_bindgen": self.made.bindgen_version,
+            "module_bytes_before_wasm_opt": self.made.module_before_opt,
+            "module_bytes_after_wasm_opt": self.made.module_after_opt,
             "steps": steps_json(&self.steps),
             "files": files,
             "budget": budget,

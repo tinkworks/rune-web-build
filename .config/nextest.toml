@@ -10,5 +10,5 @@ failure-output = "immediate-final"
 
 # The tests that compile a crate for wasm32 with cargo: the first build fetches and compiles wasm-bindgen.
 [[profile.default.overrides]]
-filter = 'test(=builds_a_real_crate_for_the_browser) | test(=the_real_wasm_opt_shrinks_a_real_module) | test(=the_fixture_boots_and_one_that_panics_is_exit_25)'
+filter = 'test(=builds_a_real_crate_for_the_browser) | test(=the_real_wasm_opt_shrinks_a_real_module) | test(=every_file_a_real_build_opens_is_in_the_key) | test(=the_fixture_boots_and_one_that_panics_is_exit_25)'
 slow-timeout = { period = "60s", terminate-after = 3 }

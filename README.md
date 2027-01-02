@@ -3,8 +3,8 @@
 Builds a Rune app for the browser, checks its size against a budget, and checks that it starts.
 
 **Status:** `build` works: it compiles a package for the browser, runs `wasm-bindgen`, optionally `wasm-opt` and Rune's
-`rune split`, writes gzip and Brotli copies, and checks a size budget. `boot` works: it starts a bundle in a headless
-browser and waits for the first frame. The reuse key is not built yet; the plan is in [AGENTS.md](AGENTS.md).
+`rune split`, writes gzip and Brotli copies, and checks a size budget. If nothing it reads has changed, the earlier bundle is the
+answer. `boot` works: it starts a bundle in a headless browser and waits for the first frame. What is left is in [AGENTS.md](AGENTS.md).
 
 ## What it will answer
 
@@ -55,9 +55,10 @@ rune-web-build build -p mek-app --out target/web --json
   `--bin`. A wasm file built for a dependency, or for another target of the package, is never taken for it. `--name`
   must be one file name (no `/` or `\`, not starting with `.` or `-`); the module has to be among the compressed files.
 - `-p` takes what cargo's `-p` takes (`app`, `app@0.1.0`, a package URL) except a pattern, which can be several packages.
-- The bundle is written to `<out>.partial` and renamed to `<out>` when everything is done. Once the build has that folder,
-  the earlier bundle is removed before anything else is checked, so a build that fails after that leaves no folder and no
-  old bundle that looks new. A usage error (exit 2) happens before anything is touched.
+- If nothing the build reads has changed since the bundle in `<out>` was built, that bundle is the answer: see [Reuse](#reuse).
+- The bundle is written to `<out>.partial` and renamed to `<out>` when everything is done. Once the build has that folder and
+  the earlier bundle is not the answer, that bundle is removed before anything else is checked, so a build that fails after
+  that leaves no folder and no old bundle that looks new. A usage error (exit 2) happens before anything is touched.
 
 ### Split builds
 
@@ -107,6 +108,64 @@ rune-web-build build -p mek-app --out target/web --json |
 - The budget is read before cargo starts. One that can't be read, has a key the tool doesn't know, lacks one of the three limits, names
   a file twice or names none is exit 17. So is one that names a file the bundle doesn't have (only the `.wasm`, `.js`, `.json` and `.ttf`
   files have sizes in the report), unless another file is over its limit: then it is exit 16 and the message has both.
+
+### Reuse
+
+A build leaves a record in its bundle, `.rune-web-build.key`: the SHA-256 of each thing it read. The next build to the same
+`--out` compares. If all of it is the same, and each file of the bundle is as it was written, cargo and the other steps don't run, the
+exit code is 0, and the report says `reused the earlier bundle` (`"reused": true` with `--json`; there are no steps then, and no
+times per file). Otherwise it builds, and the report names what changed. To build anyway, delete the bundle.
+
+What is in the key:
+
+- Every file in the folder of the package and of each package at a path that it is built from with these `--features`, also behind a
+  link to a folder, and `Cargo.lock`, which pins the packages that cargo fetched into its home. It doesn't pin files edited in a folder
+  of vendored packages (`cargo vendor`). Not in the key are `.git`, folders with a `CACHEDIR.TAG` (cargo's target folders have one), bundles of this tool, and other packages inside a package's folder. A dependency
+  for another system (`[target.'cfg(windows)'.dependencies]`) counts as one that is built.
+- The `Cargo.toml` of every package that `cargo metadata` lists outside of cargo's `registry` and `git` folders (so at a path or
+  vendored), and those it can inherit from: also of packages that only tests need, that other members of the workspace use, or that are outside the workspace. With resolver 1, the features they ask for
+  can be on in your build. Of a package that yours doesn't use, or only in tests, the other files can change without a new build.
+- If the build script of a package at a path prints neither `rerun-if-changed` nor `rerun-if-env-changed`, cargo looks at the package's
+  whole folder. Then the folders with a `CACHEDIR.TAG` and the bundles in there are in the key too, also if git ignores them, but for
+  this build's own. So a second target folder in such a package is hashed, and each change in it is a new build. So is what a link in
+  there leads to in cargo's target folder. If the package's manifest has an `include`, a `.git` in the package counts too.
+- Files outside of these folders that the package includes, and the files, folders and variables that build scripts ask cargo to watch,
+  also those of `env!` and `option_env!`. They are read from the notes rustc and cargo leave for each crate. If the path goes through a
+  link, where it leads is in the key too. Of a folder that a build script watches, everything in it counts, empty folders too, but for
+  the bundle that is being built.
+- Cargo's config files, the toolchain files, and the files and programs these name, such as a wrapper or a linker.
+- The versions of cargo and rustc, and the bytes and version of `wasm-bindgen`, `wasm-opt`, `rune` and this tool.
+- The folder the tool is run from: with resolver 1, cargo gives `--features` and `--no-default-features` to the package of that folder,
+  not to the one in `-p`. So the same command from another folder builds.
+- The flags, but for `--out`, `--budget` and `--json`. The budget of this run is checked against the bundle, reused or not.
+- Variables that start with `CARGO`, `__CARGO`, `RUSTC`, `RUSTFLAGS`, `RUSTUP_TOOLCHAIN`, `WASM_BINDGEN_`, `BINARYEN_`, `RUNE_` or
+  `SOURCE_DATE_EPOCH`, but for cargo's on output, downloads, registries (their tokens) and the number of jobs.
+- `/etc/os-release` and the version of `cc`, for the system that links build scripts and macros.
+
+Good to know:
+
+- The key has the paths of the workspace, cargo's home and the target folder, since they can end up in the module. A bundle copied to
+  another path is built again.
+- `cargo metadata` needs the crates for every system, also those only Windows needs, and downloads what is missing. Offline without
+  them, no build is reused, and the report says so: run `cargo fetch --locked` without `--target` before.
+- It sees what cargo sees. A build script or macro that reads something outside its package and doesn't tell cargo (the time, the network,
+  the output of `git`) is not seen, as it isn't by `cargo build`.
+- If a source is replaced by a file with an older modification time, or edited in a vendored package, cargo keeps its old build, and the
+  bundle made of that is recorded under the new key. So after `touch` or `cargo clean` delete the bundle too.
+- A build is never reused, and the report says why, if something in the key changed while it ran (also if it was changed back: the
+  time of the last write of each file and link tells), if a build script watches a file that
+  isn't there or a folder with cargo's target folder in it (cargo runs it every time), if cargo left no notes, or if the toolchain was
+  built from source. So name what the script reads, `rerun-if-changed=assets`, not `.` in a package that has the target folder in it. If the
+  script names nothing, a package's own `target` does no harm: cargo passes over it. A target
+  folder with another name in there does, and one that is a link.
+- It asks git only where cargo does and it matters: the build script names nothing, and the package has cargo's `target` or another
+  package in its folder. If git tracks files in that `target`, or can't answer, the build is not reused. A folder whose `Cargo.toml` git
+  doesn't list is not another package for cargo, so what is in it is in the key.
+- A linker script that `RUSTFLAGS` names by a path from the workspace's folder is not in the key if the tool is run from another one. Cargo
+  doesn't build again for a change in it either.
+- The record has paths and names of variables, and hashes, never values. Keep files that start with a dot off a public web server.
+- `tests/reuse.rs` changes each input of a recorded key and expects a new one, and holds the key against every file a real
+  build opens, listed by `strace`. That build has no `--split`, so what the real `rune` opens has not been listed.
 
 ### What it touches beside `--out`
 
@@ -179,7 +238,7 @@ report has the time of the whole check, of the browser's start, and from loading
 
 | Code | Means |
 | --- | --- |
-| 0 | Built; the report is on stdout |
+| 0 | Built, or the earlier bundle is still the answer; the report on stdout says which |
 | 2 | No command given (nothing was done), or a usage error (a bad `--name`, `--out` or `-p` included) |
 | 3 | No `Cargo.toml` here or above, or `Cargo.lock` can't be read |
 | 4 | `Cargo.lock` has no `wasm-bindgen`, or more than one version of it |

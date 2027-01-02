@@ -1,0 +1,3 @@
+# Cargo reads this file too.
+[profile.release]
+opt-level = "s"

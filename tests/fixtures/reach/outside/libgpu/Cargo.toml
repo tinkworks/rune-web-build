@@ -1,0 +1,6 @@
+# Only with the feature `gpu` of `app`. Its name starts as the file of a library does.
+[package]
+name = "libgpu"
+version = "0.1.0"
+edition.workspace = true
+publish = false

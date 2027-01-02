@@ -7,12 +7,15 @@ mod build;
 mod bundle;
 mod compress;
 mod failure;
+mod key;
 mod lockfile;
 mod report;
+mod reuse;
 mod serve;
 mod snippets;
 mod split;
 mod tools;
+mod track;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -23,7 +26,9 @@ use clap::builder::{PathBufValueParser, TypedValueParser};
 use clap::{Args, Parser, Subcommand};
 
 use failure::{Code, Failure};
-use report::{Report, Step};
+use key::{Ask, Key};
+use report::{KeyNote, Report, Step};
+use reuse::Made;
 
 #[derive(Parser)]
 #[command(name = "rune-web-build", version, about)]
@@ -39,6 +44,9 @@ enum Command {
     /// Run it in the package's workspace: cargo picks that folder's toolchain and Cargo.lock, and may fetch
     /// the crates the lockfile names. The tool never downloads wasm-bindgen, wasm-opt or rune: a missing or wrong one
     /// is an error that says what to install.
+    ///
+    /// If nothing the build reads has changed since the earlier bundle in `<out>`, that bundle is the answer: nothing
+    /// is built, and the report says so.
     ///
     /// The bundle is written to the folder `<out>.partial` and renamed. A build first takes that folder, then
     /// removes the earlier bundle, so one that fails after that leaves no bundle. If it finds that it can't remove
@@ -142,11 +150,87 @@ fn out_folder(out: PathBuf) -> Result<PathBuf, String> {
 }
 
 fn build(args: &BuildArgs) -> Result<Report, Failure> {
-    // First, so that whatever fails below leaves no earlier bundle that looks like this build's.
     let staging = bundle::Staging::begin(&args.out)?;
-    match build_in(args, &staging) {
+    let start = Instant::now();
+    let ask = ask(args, [staging.out(), staging.dir()].map(Path::to_path_buf));
+    let key = Key::read(&ask);
+    let earlier = key.as_ref().map_err(String::clone).and_then(|key| reuse::earlier(staging.out(), key));
+    let time = start.elapsed();
+    let why = match earlier {
+        Ok((made, digest)) => {
+            let budget = args.budget.as_deref().map(|file| budget::Budget::read(file)?.check(&made.files)).transpose();
+            let budget = match budget {
+                Ok(budget) => budget,
+                // As after any failed build, there is no bundle.
+                Err(failure) => return Err(staging.replace()?.abandon(failure)),
+            };
+            staging.keep_earlier()?;
+            return Ok(report(args, KeyNote { digest: Some(digest), time, why: None }, None, made, budget));
+        }
+        Err(why) => why,
+    };
+    // Before anything else, so that whatever fails below leaves no earlier bundle that looks like this build's.
+    let staging = staging.replace()?;
+    match build_in(args, &staging, Before { ask, key, time, why }) {
         Ok(report) => staging.publish().map(|()| report),
         Err(failure) => Err(staging.abandon(failure)),
+    }
+}
+
+/// What the bundle depends on in `args`. Every flag is named here, so that a new one doesn't compile until it is
+/// decided whether it belongs in the key.
+fn ask(args: &BuildArgs, own: [PathBuf; 2]) -> Ask<'_> {
+    let BuildArgs { package, bin, features, no_default_features, profile, opt, name, names, split, chunk_tag, out: _, budget: _, json: _ } =
+        args;
+    let optional = |value: &Option<String>| value.as_ref().map_or_else(|| "none".to_string(), |v| format!("={v}"));
+    let mut programs = vec!["wasm-bindgen"];
+    if opt != "none" {
+        programs.push("wasm-opt");
+    }
+    if *split {
+        programs.push("rune");
+    }
+    Ask {
+        package,
+        features: features.as_deref(),
+        flags: vec![
+            ("--package", package.clone()),
+            ("--bin", optional(bin)),
+            ("--features", optional(features)),
+            ("--no-default-features", no_default_features.to_string()),
+            ("--profile", profile.clone()),
+            ("--opt", opt.clone()),
+            ("--name", optional(name)),
+            ("--names", names.to_string()),
+            ("--split", split.to_string()),
+            ("--chunk-tag", optional(chunk_tag)),
+        ],
+        programs,
+        own,
+    }
+}
+
+/// What is known when it is clear that a build is needed.
+struct Before<'a> {
+    ask: Ask<'a>,
+    key: Result<Key, String>,
+    /// The time it took to find the key.
+    time: std::time::Duration,
+    /// Why the earlier bundle is not the answer.
+    why: String,
+}
+
+/// The report of a build, or of a bundle that is reused when there are no `steps`.
+fn report(args: &BuildArgs, key: KeyNote, steps: Option<Vec<Step>>, made: Made, budget: Option<budget::Within>) -> Report {
+    Report {
+        package: args.package.clone(),
+        profile: args.profile.clone(),
+        out: args.out.clone(),
+        reused: steps.is_none(),
+        key,
+        steps: steps.unwrap_or_default(),
+        made,
+        budget,
     }
 }
 
@@ -179,7 +263,7 @@ fn compress_bundle(staging: &bundle::Staging, split: Option<(&split::Split, serd
 }
 
 /// Everything between taking the folder and making it the bundle.
-fn build_in(args: &BuildArgs, staging: &bundle::Staging) -> Result<Report, Failure> {
+fn build_in(args: &BuildArgs, staging: &bundle::Staging, before: Before) -> Result<Report, Failure> {
     // Before cargo, so that a budget that can't be used doesn't cost a build.
     let budget = args.budget.as_deref().map(budget::Budget::read).transpose()?;
     let lock_path = build::lockfile()?;
@@ -195,8 +279,9 @@ fn build_in(args: &BuildArgs, staging: &bundle::Staging) -> Result<Report, Failu
 
     let mut steps = Vec::new();
 
+    let started = staging.time_of_files()?;
     let start = Instant::now();
-    let wasm = build::cargo(&build::Compile {
+    let (wasm, messages) = build::cargo(&build::Compile {
         package: &args.package,
         bin: args.bin.as_deref(),
         features: args.features.as_deref(),
@@ -274,17 +359,20 @@ fn build_in(args: &BuildArgs, staging: &bundle::Staging) -> Result<Report, Failu
         return Err(Failure::new(Code::BindgenFailed, format!("{module_name} is not among the compressed files of the bundle")));
     }
     let budget = budget.map(|b| b.check(&files)).transpose()?;
-    Ok(Report {
-        package: args.package.clone(),
-        profile: args.profile.clone(),
-        out: args.out.clone(),
-        bindgen_version,
-        steps,
-        module_before_opt,
-        module_after_opt,
-        files,
-        budget,
-    })
+    let made = Made { bindgen_version, module_before_opt, module_after_opt, files };
+    let start = Instant::now();
+    let inputs = before.key.and_then(|key| {
+        let after = Key::read(&before.ask)?;
+        let key = reuse::still(key, &after)?;
+        let tracked = track::tracked(&messages, &key, &after.left_out, started)?;
+        Ok((key.inputs, tracked))
+    });
+    let (digest, why) = match inputs {
+        Ok((inputs, tracked)) => (Some(reuse::record(staging, &inputs, &tracked, &made)?), before.why),
+        Err(why) => (None, why),
+    };
+    let key = KeyNote { digest, time: before.time + start.elapsed(), why: Some(why) };
+    Ok(report(args, key, Some(steps), made, budget))
 }
 
 fn size(path: &std::path::Path) -> Result<u64, Failure> {

@@ -43,6 +43,11 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = false
 
+# It hashes whole programs in every test that builds.
+[profile.dev.package.sha2]
+opt-level = 3
+debug = false
+
 [profile.ci]
 inherits = "dev"
 debug = false
